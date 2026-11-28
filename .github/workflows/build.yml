@@ -376,7 +376,7 @@ jobs:
               override fun onCreate() {
                   super.onCreate()
                   val p = Prefs(this)
-                  L.override = { lang, key -> p.responseOverride(lang, key) }
+                  L.userOverride = { lang, key -> p.responseOverride(lang, key) }
                   Ops.ensureChannels(this)
               }
           }
@@ -466,7 +466,7 @@ jobs:
                       }
                       ACTION_SPEAK -> {
                           ensureForeground()
-                          say(intent.getStringExtra("text") ?: "") { if (!listening && !recorder.active) stopSelf() }
+                          say(intent?.getStringExtra("text") ?: "") { if (!listening && !recorder.active) stopSelf() }
                       }
                       ACTION_SYNC -> {
                           ensureForeground()
@@ -714,7 +714,7 @@ jobs:
           /** Üç dilli cevap metinleri, komut cümleleri ve arayüz yazıları. */
           object L {
               /** (dil, anahtar) -> kullanıcının düzenlediği cevap */
-              var override: ((String, String) -> String?)? = null
+              var userOverride: ((String, String) -> String?)? = null
 
               fun idx(lang: String) = when (lang) { "en" -> 1; "ar" -> 2; else -> 0 }
 
@@ -722,7 +722,7 @@ jobs:
                   S[key]?.getOrNull(idx(lang)) ?: S[key]?.get(0) ?: key
 
               fun t(lang: String, key: String, vararg kv: Pair<String, String>): String {
-                  var s = override?.invoke(lang, key) ?: default(lang, key)
+                  var s = userOverride?.invoke(lang, key) ?: default(lang, key)
                   for ((k, v) in kv) s = s.replace("{$k}", v)
                   return s
               }
@@ -1073,18 +1073,21 @@ jobs:
               // ---- ortak bileşenler ----
               @Composable
               fun Item(label: String, second: String? = null, onClick: () -> Unit) {
-                  if (style == 1)
-                      CompactChip(onClick = onClick, label = { Text(label, maxLines = 1) }, secondaryLabel = second?.let { { Text(it, maxLines = 1) } },
+                  if (style == 1) {
+                      CompactChip(onClick = onClick, label = { Text(if (second != null) "$label · $second" else label, maxLines = 1) },
                           modifier = Modifier.fillMaxWidth())
-                  else
-                      Chip(onClick = onClick, label = { Text(label, maxLines = 2) }, secondaryLabel = second?.let { { Text(it, maxLines = 3) } },
+                  } else if (second != null) {
+                      Chip(onClick = onClick, label = { Text(label, maxLines = 2) }, secondaryLabel = { Text(second, maxLines = 3) },
                           colors = ChipDefaults.secondaryChipColors(), modifier = Modifier.fillMaxWidth())
+                  } else {
+                      Chip(onClick = onClick, label = { Text(label, maxLines = 2) },
+                          colors = ChipDefaults.secondaryChipColors(), modifier = Modifier.fillMaxWidth())
+                  }
               }
 
               @Composable
               fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
-                  ToggleChip(checked = value, onCheckedChange = onChange, label = { Text(label, maxLines = 2) },
-                      toggleControl = { Switch(checked = value) }, modifier = Modifier.fillMaxWidth())
+                  Item(label, if (value) s("ui_on") else s("ui_off")) { onChange(!value) }
               }
 
               @Composable
@@ -1270,7 +1273,7 @@ jobs:
                                       item { Item(s("ui_back") + " ⟳") { bump() } }
                                   }
                               }
-                              else -> route = "home"
+                              else -> { route = "home" }
                           }
                       }
                   }
@@ -1386,6 +1389,7 @@ jobs:
 
               // ---- el feneri (tam parlaklık beyaz ekran) ----
               object Flash {
+                  private val main = Handler(Looper.getMainLooper())
                   private var view: View? = null
                   private var lock: PowerManager.WakeLock? = null
                   fun isOn() = view != null
@@ -1718,7 +1722,7 @@ jobs:
               private val lang get() = prefs.lang
               private fun a() = prefs.address()
               private fun say(key: String, vararg kv: Pair<String, String>) = host.say(L.t(lang, key, "a" to a(), *kv))
-              private fun open(s: St, ms: Long) { st = s; until = System.currentTimeMillis() + ms }
+              private fun openSt(s: St, ms: Long) { st = s; until = System.currentTimeMillis() + ms }
 
               // ------------------------------------------------------------------ giriş
               /** Tanıyıcının önerdiği cümleler (en iyi ilk). */
@@ -1744,14 +1748,14 @@ jobs:
               }
 
               private fun handleCmd(cmd: String) {
-                  if (cmd.isEmpty()) { open(St.AWAIT, 10_000); say("listening"); return }
+                  if (cmd.isEmpty()) { openSt(St.AWAIT, 10_000); say("listening"); return }
                   customExact(cmd)?.let { host.say(it); return }
                   val def = Intents.match(prefs, lang, cmd)
                   if (def == null) {
                       customContains(cmd)?.let { host.say(it); return }
                       say("unknown"); return
                   }
-                  run(def.id, cmd)
+                  exec(def.id, cmd)
               }
 
               private fun customList(): List<JSONObject> { val a = prefs.arr("custom"); return List(a.length()) { a.getJSONObject(it) } }
@@ -1788,7 +1792,7 @@ jobs:
                               no -> finalizeName("")
                               yes -> {
                                   val nm = raw.replace(Regex("(?i)^\\s*(evet|yes|نعم)[,.!\\s]*"), "").trim()
-                                  if (nm.isBlank()) { open(St.NAME_TEXT, 20_000); say("ask_name") } else finalizeName(nm)
+                                  if (nm.isBlank()) { openSt(St.NAME_TEXT, 20_000); say("ask_name") } else finalizeName(nm)
                               }
                               else -> finalizeName(raw.trim())   // doğrudan isim söylendi
                           }
@@ -1824,7 +1828,7 @@ jobs:
                   dict.clear()
                   if (text.isEmpty()) { st = St.NONE; say("note_empty"); return }
                   pendingNoteText = text
-                  if (prefs.askNoteName) { kind = "NOTE"; open(St.NAME_YN, 20_000); say("note_name_ask") }
+                  if (prefs.askNoteName) { kind = "NOTE"; openSt(St.NAME_YN, 20_000); say("note_name_ask") }
                   else { st = St.NONE; saveNote(""); say("note_saved") }
               }
 
@@ -1922,7 +1926,7 @@ jobs:
               }
 
               // ------------------------------------------------------------------ komut yürütme
-              private fun run(id: String, cmd: String) {
+              private fun exec(id: String, cmd: String) {
                   when (id) {
                       "TIME" -> {
                           val c = Calendar.getInstance()
@@ -1968,7 +1972,7 @@ jobs:
                       }
                       "CD_START" -> {
                           val d = Parse.durationSec(cmd)
-                          if (d == null) { open(St.CD_DUR, 15_000); say("cd_ask") } else startCountdown(d)
+                          if (d == null) { openSt(St.CD_DUR, 15_000); say("cd_ask") } else startCountdown(d)
                       }
                       "CD_CANCEL" -> {
                           Sched.items(prefs).filter { it.optString("type") == "cd" }.forEach { Sched.remove(ctx, prefs, it.optString("id")) }
@@ -1979,7 +1983,7 @@ jobs:
                           if (c == null) say("need_time") else {
                               val aid = Sched.add(ctx, prefs, "alarm", "", Util.nextEpoch(c.first, c.second), c.first, c.second)
                               pendId = aid; kind = "ALARM"
-                              open(St.NAME_YN, 20_000)
+                              openSt(St.NAME_YN, 20_000)
                               host.say(L.t(lang, "alarm_set", "a" to a(), "t" to Util.alarmWords(lang, c.first, c.second)) + " " + L.t(lang, "alarm_askname"))
                           }
                       }
@@ -2000,7 +2004,7 @@ jobs:
                           if (epoch == null) say("need_time") else {
                               pendId = Sched.add(ctx, prefs, "rem", "", epoch)
                               kind = "REM"
-                              open(St.NAME_TEXT, 25_000)
+                              openSt(St.NAME_TEXT, 25_000)
                               say("rem_askname")
                           }
                       }
@@ -2062,7 +2066,7 @@ jobs:
                       }
                       "REC_START" -> if (host.recActive()) say("rec_start") else if (host.recStart()) say("rec_start") else say("rec_fail")
                       "REC_STOP" -> if (host.recStop()) say("rec_stop") else say("rec_none")
-                      "NOTE_START" -> { dict.clear(); open(St.NOTE_DICT, 120_000); say("listening") }
+                      "NOTE_START" -> { dict.clear(); openSt(St.NOTE_DICT, 120_000); say("listening") }
                       "NOTE_READ" -> {
                           val a = prefs.arr("notes")
                           if (a.length() == 0) say("note_none") else {
@@ -2525,7 +2529,14 @@ jobs:
           KUTBI_EOF
       - name: APK derle
         working-directory: kutbi_src
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --console=plain 2>&1 | tee build.log
+      - name: HATA OZETI
+        if: failure()
+        working-directory: kutbi_src
+        run: |
+          grep -E "^e: |error:|What went wrong" -A2 build.log | head -60 || true
       - uses: actions/upload-artifact@v4
         with:
           name: Kutbi-apk
