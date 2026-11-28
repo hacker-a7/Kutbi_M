@@ -1334,7 +1334,7 @@ jobs:
                                   item { Text(s("ui_voice_help"), color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
                                   for (code in listOf("tr", "ar", "en")) {
                                       val ok = speaker.langOk(code)
-                                      val st = when (ok) { null -> "…"; true -> "✓ " + s("ui_lang_ok"); false -> "✗ " + s("ui_lang_no") }
+                                      val st = if (ok == null) "…" else if (ok) "✓ " + s("ui_lang_ok") else "✗ " + s("ui_lang_no")
                                       item { Item(L.langNames[code] ?: code, st) { bump() } }
                                   }
                                   item { Item(s("ui_voice_store")) { Ops.openTtsStore(ctx) } }
@@ -2960,7 +2960,8 @@ jobs:
         if: failure()
         working-directory: kutbi_src
         run: |
-          grep -E "^e: |error:|What went wrong" -A2 build.log | head -60 || true
+          grep -E "^e: |error:|AAPT|Execution failed" build.log | sed -e "s#file:///home/runner/work/[^/]*/[^/]*/kutbi_src/app/src/main/java/com/kutbi/watch/##" | head -12 | while IFS= read -r l; do echo "::error::$l"; done
+          true
       - uses: actions/upload-artifact@v4
         with:
           name: Kutbi-apk
