@@ -1,24 +1,57 @@
 name: Build Kutbi APK
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: "17"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.5
+          gradle-version: "8.5"
+
       - name: Proje dosyalarini olustur
         run: |
-          mkdir -p kutbi_src && cd kutbi_src
-          mkdir -p "$(dirname 'app/build.gradle.kts')"
-          cat > 'app/build.gradle.kts' <<'KUTBI_EOF'
+          set -e
+          mkdir -p kutbi_src
+          cd kutbi_src
+
+          mkdir -p app/src/main/java/com/kutbi/watch
+
+          cat > settings.gradle.kts <<'KUTBI_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Kutbi"
+          include(":app")
+          KUTBI_EOF
+
+          cat > gradle.properties <<'KUTBI_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          KUTBI_EOF
+
+          cat > app/build.gradle.kts <<'KUTBI_EOF'
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -58,8 +91,8 @@ jobs:
               implementation("androidx.wear:wear-input:1.1.0")
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
-          cat > 'app/src/main/AndroidManifest.xml' <<'KUTBI_EOF'
+
+          cat > app/src/main/AndroidManifest.xml <<'KUTBI_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -113,7 +146,6 @@ jobs:
                       android:name="com.google.android.wearable.standalone"
                       android:value="true" />
 
-                  <!-- Ayarlar / ana arayüz -->
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -139,8 +171,8 @@ jobs:
               </application>
           </manifest>
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/DataSync.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/DataSync.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/DataSync.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import android.content.Context
@@ -152,12 +184,6 @@ jobs:
           import java.util.Calendar
           import java.util.Locale
 
-          /**
-           * İnternetten bir kez çekilip çevrimdışı saklanan veriler:
-           *  - Hicri takvim: 12 ay ileri
-           *  - Namaz vakitleri: bu ay + gelecek ay (ülke/il/ilçe ayarına göre)
-           * Kaynak: Aladhan API (api.aladhan.com)
-           */
           object DataSync {
               private fun fmt() = SimpleDateFormat("yyyy-MM-dd", Locale.US)
               fun key(c: Calendar = Calendar.getInstance()): String = fmt().format(c.time)
@@ -165,11 +191,9 @@ jobs:
                   val c = Calendar.getInstance(); c.add(Calendar.DAY_OF_MONTH, n); return key(c)
               }
 
-              /** Sırayla: İmsak, Güneş, Öğle, İkindi, Akşam, Yatsı ("HH:mm") */
               fun prayers(p: Prefs, dayKey: String): List<String>? =
                   p.obj("prayers").optString(dayKey, "").takeIf { it.isNotEmpty() }?.split(",")
 
-              /** (gün, ay numarası 1-12, yıl) ya da veri bittiyse null */
               fun hijri(p: Prefs): Triple<Int, Int, Int>? {
                   purge(p)
                   val s = p.obj("hijri").optString(dayKeyPlus(p.hijriAdj), "")
@@ -178,7 +202,6 @@ jobs:
                   return Triple(x[0].toInt(), x[1].toInt(), x[2].toInt())
               }
 
-              /** Geçmiş günlerin verisini sil. */
               fun purge(p: Prefs) {
                   val limit = dayKeyPlus(-2)
                   for (name in listOf("hijri", "prayers")) {
@@ -203,7 +226,6 @@ jobs:
               @Volatile var lastHijriOk = false
               @Volatile var lastPrayerOk = false
 
-              /** run() sonrası kullanıcıya gösterilecek metin anahtarı. */
               fun resultKey(p: Prefs): String = when {
                   lastHijriOk && (lastPrayerOk || p.city.isBlank()) -> "sync_ok"
                   lastHijriOk -> "sync_partial_prayer"
@@ -213,7 +235,6 @@ jobs:
 
               private fun gKey(dmy: String): String { val x = dmy.split("-"); return "${x[2]}-${x[1]}-${x[0]}" }
 
-              /** Arka plan thread'inde çağır. Başarılıysa true. */
               fun run(ctx: Context, p: Prefs): Boolean {
                   var hijriOk = false
                   var prayerOk = false
@@ -233,7 +254,7 @@ jobs:
                       }
                       p.saveObj("hijri", hj)
                       hijriOk = true
-                  } catch (e: Exception) { /* çevrimdışı olabilir */ }
+                  } catch (e: Exception) { }
 
                   if (p.city.isNotBlank()) {
                       try {
@@ -241,7 +262,7 @@ jobs:
                           val addr = listOf(p.district, p.city, p.country).filter { it.isNotBlank() }.joinToString(", ")
                           val enc = URLEncoder.encode(addr, "UTF-8")
                           val turkey = Util.fold(p.country).let { it.contains("turk") }
-                          val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
+                          val method = if (turkey) 13 else 3
                           val c = Calendar.getInstance()
                           for (i in 0 until 2) {
                               val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
@@ -267,8 +288,8 @@ jobs:
               }
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/KutbiApp.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/KutbiApp.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/KutbiApp.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import android.app.Application
@@ -282,8 +303,8 @@ jobs:
               }
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/KutbiService.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/KutbiService.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/KutbiService.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import android.app.Notification
@@ -302,6 +323,7 @@ jobs:
           import android.net.Network
           import android.os.BatteryManager
           import android.os.Build
+          import android.os.Bundle
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
@@ -309,15 +331,10 @@ jobs:
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
-          import android.os.Bundle
           import androidx.core.app.NotificationCompat
           import androidx.core.content.ContextCompat
           import java.util.Calendar
 
-          /**
-           * Kutbi'nin kalbi: ön plan servisi. Sürekli dinler, yalnızca "Kutbi" uyandırma kelimesinden
-           * sonraki komutu işler. Kapatılınca mikrofon da, dinleme de tamamen durur (pil harcamaz).
-           */
           class KutbiService : Service(), Router.Host, SensorEventListener {
 
               companion object {
@@ -327,7 +344,7 @@ jobs:
                   const val ACTION_SYNC = "com.kutbi.SYNC"
                   @Volatile var listening = false
                   @Volatile var lastHeard = ""
-                  @Volatile var lastErr = ""      // anahtar: diag_* ya da boş
+                  @Volatile var lastErr = ""
                   @Volatile var lastErrCode = 0
                   @Volatile var lastSaid = ""
                   @Volatile var lastTts = ""
@@ -382,7 +399,6 @@ jobs:
                   return if (listening) START_STICKY else START_NOT_STICKY
               }
 
-              // ---------------------------------------------------------------- dinleme modu
               private fun startListeningMode() {
                   ensureForeground()
                   if (listening) return
@@ -423,7 +439,6 @@ jobs:
                   foregroundStarted = true
               }
 
-              // ---------------------------------------------------------------- ses tanıma döngüsü
               private val listenRunnable = Runnable { startRecognizer() }
 
               private fun scheduleListen(delayMs: Long) {
@@ -455,7 +470,6 @@ jobs:
                           putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                          // "Kutbi" kelimesini tanıma ipucu olarak ver (Android 13+)
                           putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, arrayListOf("Kutbi", "Kutbi saat kaç", "Kutbi not al"))
                       }
                       recognizer?.startListening(i)
@@ -496,7 +510,7 @@ jobs:
                               scheduleListen(1500)
                           }
                           12, 13 -> scheduleListen(6000)
-                          else -> scheduleListen(gap())   // sessizlik / eşleşme yok: sessizce yeniden dinle
+                          else -> scheduleListen(gap())
                       }
                   }
 
@@ -509,13 +523,12 @@ jobs:
                   }
               }
 
-              // ---------------------------------------------------------------- Router.Host
               override fun say(text: String, then: (() -> Unit)?) {
                   if (text.isBlank()) { then?.invoke(); return }
                   lastSaid = text
                   speaking = true
                   main.removeCallbacks(listenRunnable)
-                  try { recognizer?.cancel() } catch (e: Exception) { }   // kendi sesini duymasın
+                  try { recognizer?.cancel() } catch (e: Exception) { }
                   speaker.speak(text) {
                       speaking = false
                       then?.invoke()
@@ -542,7 +555,6 @@ jobs:
               }
 
               override fun powerSave(on: Boolean) {
-                  // Sistem pil tasarrufu: yalnızca adb ile WRITE_SECURE_SETTINGS verildiyse çalışır.
                   try { Settings.Global.putInt(contentResolver, "low_power", if (on) 1 else 0) } catch (e: Exception) { }
                   if (on) unregisterSteps() else registerSteps()
               }
@@ -559,7 +571,6 @@ jobs:
 
               override fun langChanged() { try { recognizer?.cancel() } catch (e: Exception) { }; recreateRecognizer() }
 
-              // ---------------------------------------------------------------- şarj anonsu
               private fun registerPower() {
                   val rx = object : BroadcastReceiver() {
                       override fun onReceive(c: Context, i: Intent) {
@@ -577,7 +588,6 @@ jobs:
                   powerRx = rx
               }
 
-              // ---------------------------------------------------------------- internet gelince veri güncelle
               private fun registerNetwork() {
                   val cm = getSystemService(ConnectivityManager::class.java)
                   val cb = object : ConnectivityManager.NetworkCallback() {
@@ -588,7 +598,6 @@ jobs:
                   try { cm.registerDefaultNetworkCallback(cb); netCb = cb } catch (e: Exception) { }
               }
 
-              // ---------------------------------------------------------------- adım sayar
               private fun registerSteps() {
                   val sm = getSystemService(SensorManager::class.java)
                   sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let {
@@ -629,13 +638,11 @@ jobs:
               }
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/L.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/L.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/L.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
-          /** Üç dilli cevap metinleri, komut cümleleri ve arayüz yazıları. */
           object L {
-              /** (dil, anahtar) -> kullanıcının düzenlediği cevap */
               var userOverride: ((String, String) -> String?)? = null
 
               fun idx(lang: String) = when (lang) { "en" -> 1; "ar" -> 2; else -> 0 }
@@ -669,7 +676,6 @@ jobs:
 
               val langNames = mapOf("tr" to "Türkçe", "en" to "English", "ar" to "العربية")
 
-              // anahtar -> [tr, en, ar]
               private val S: Map<String, Array<String>> = mapOf(
                   "defAddress" to arrayOf("Efendim", "Sir", "سيدي"),
                   "listening" to arrayOf("Dinliyorum {a}.", "I'm listening, {a}.", "أنا أسمعك يا {a}."),
@@ -765,8 +771,6 @@ jobs:
                   "bye" to arrayOf("Görüşürüz {a}.", "See you, {a}.", "إلى اللقاء يا {a}."),
                   "charge_on" to arrayOf("Şarj oluyor yüzde {p}.", "Charging, {p} percent.", "جار الشحن {p} بالمئة."),
                   "charge_off" to arrayOf("Şarj kesildi yüzde {p}.", "Unplugged, {p} percent.", "توقف الشحن {p} بالمئة."),
-
-                  // ---- arayüz ----
                   "svc_started" to arrayOf("Kutbi aktif.", "Kutbi is on.", "قطبي يعمل."),
                   "ui_ok" to arrayOf("Tamam", "OK", "موافق"),
                   "ui_diag" to arrayOf("Durum", "Status", "الحالة"),
@@ -849,10 +853,6 @@ jobs:
 
           class IntentDef(val id: String, val phrases: Map<String, List<String>>, val respKey: String? = null)
 
-          /**
-           * Komut tanımları. "+" = hepsi geçmeli, "|" = alternatif cümleler.
-           * Sıralama önemli: önce özel, sonra genel eşleşenler.
-           */
           object Intents {
               private fun d(id: String, tr: String, en: String, ar: String, resp: String? = null) =
                   IntentDef(id, mapOf("tr" to tr.split('|'), "en" to en.split('|'), "ar" to ar.split('|')), resp)
@@ -909,15 +909,14 @@ jobs:
               }
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Local.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/Local.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/Local.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import android.content.Context
           import android.os.Handler
           import android.os.Looper
 
-          /** Servis kapalıyken "Komut dene" ekranında kullanılan yerel Router sahibi. */
           class LocalHost(private val ctx: Context, private val prefs: Prefs, private val speaker: Speaker) : Router.Host {
               private val main = Handler(Looper.getMainLooper())
               private val recorder = Recorder(ctx)
@@ -941,8 +940,8 @@ jobs:
               override fun langChanged() {}
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Visuals.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/Visuals.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/Visuals.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import androidx.compose.foundation.Canvas
@@ -962,8 +961,6 @@ jobs:
           import androidx.wear.compose.material.MaterialTheme
           import androidx.wear.compose.material.Text
           import java.util.Calendar
-
-          /** Namaz vakitlerini ve hicri takvimi görsel olarak gösteren ekranlar. Ayarlardan açılıp kapatılabilir. */
 
           private fun nowMinutes(): Int {
               val c = Calendar.getInstance()
@@ -1076,8 +1073,8 @@ jobs:
               }
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/MainActivity.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/MainActivity.kt' <<'KUTBI_EOF'
+
+          cat > app/src/main/java/com/kutbi/watch/MainActivity.kt <<'KUTBI_EOF'
           package com.kutbi.watch
 
           import android.Manifest
@@ -1088,8 +1085,6 @@ jobs:
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
-          import android.os.PowerManager
-          import android.provider.Settings
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.BackHandler
@@ -1098,6 +1093,7 @@ jobs:
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.compose.foundation.background
           import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Row
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
@@ -1122,12 +1118,12 @@ jobs:
           import androidx.wear.compose.material.*
           import androidx.wear.input.RemoteInputIntentHelper
           import kotlinx.coroutines.delay
+          import org.json.JSONArray
           import org.json.JSONObject
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
-          /** Dinlemeyi aç/kapat (arayüzden ve "düğmeyle aç/kapat" modundan ortak kullanılır). */
           fun toggleServiceNow(ctx: Context, prefs: Prefs) {
               if (KutbiService.listening) {
                   ctx.startService(Intent(ctx, KutbiService::class.java).setAction(KutbiService.ACTION_STOP))
@@ -1143,7 +1139,6 @@ jobs:
                   super.onCreate(savedInstanceState)
                   val route = intent?.getStringExtra("route")
                   val prefs = Prefs(this)
-                  // "Düğmeyle aç/kapat" modu: uygulama açılınca dinlemeyi açar/kapatır ve kapanır
                   if (route == null && savedInstanceState == null && prefs.buttonToggle &&
                       checkSelfPermission(Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                       toggleServiceNow(this, prefs)
@@ -1180,7 +1175,7 @@ jobs:
               val ctx = LocalContext.current
               val prefs = remember { Prefs(ctx) }
               val mainH = remember { Handler(Looper.getMainLooper()) }
-              var rev by remember { mutableStateOf(0) }          // ayar değişince arayüzü yeniler
+              var rev by remember { mutableStateOf(0) }
               fun bump() { rev++ }
               var route by routeState
               var arg by remember { mutableStateOf("") }
@@ -1208,7 +1203,6 @@ jobs:
               DisposableEffect(Unit) { onDispose { speaker.shutdown() } }
               val local = remember { LocalHost(ctx, prefs, speaker) }
 
-              // ---- izin ve metin giriş yardımcıları ----
               val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { bump() }
               var textCb by remember { mutableStateOf<((String) -> Unit)?>(null) }
               val textLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -1216,7 +1210,6 @@ jobs:
                   if (!t.isNullOrBlank()) textCb?.invoke(t.trim())
                   bump()
               }
-              /** Saatin kendi giriş ekranı (ses/klavye). Yoksa false döner. */
               fun tryRemote(label: String, cb: (String) -> Unit): Boolean = try {
                   textCb = cb
                   val ri = RemoteInput.Builder("t").setLabel(label).build()
@@ -1225,11 +1218,9 @@ jobs:
                   textLauncher.launch(i)
                   true
               } catch (e: Exception) { false }
-              /** Yeni metin: saatte ses/klavye ekranı, yoksa uygulamanın kendi yazı ekranı. */
               fun ask(label: String, cb: (String) -> Unit) {
                   if (!tryRemote(label, cb)) pendingInput = InputReq(label, "", null, cb)
               }
-              /** Var olan metni düzenle: mevcut yazı hazır gelir, silmeden değiştirirsin. */
               fun askEdit(label: String, initial: String, onDelete: (() -> Unit)? = null, cb: (String) -> Unit) {
                   pendingInput = InputReq(label, initial, onDelete, cb)
               }
@@ -1246,7 +1237,6 @@ jobs:
                   } catch (e: Exception) { }
               }
 
-              /** Veri güncelleme: internet yoksa söyler, bitince sonucu yazı + ses + titreşimle bildirir. */
               fun doSync() {
                   if (!Ops.online(ctx)) {
                       val m = s("sync_nonet"); syncInfo = m
@@ -1273,7 +1263,6 @@ jobs:
                   mainH.postDelayed({ said = KutbiService.lastSaid; bump() }, 300)
               }
 
-              // ---- ortak bileşenler ----
               @Composable
               fun Item(label: String, second: String? = null, lines: Int = 3, onClick: () -> Unit) {
                   if (second != null) {
@@ -1344,12 +1333,11 @@ jobs:
                       androidx.compose.ui.platform.LocalLayoutDirection provides
                           if (rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr
                   ) {
-                      Box0 {
+                      Box(modifier = Modifier.fillMaxSize()) {
                           val pi = pendingInput
                           if (pi != null) {
                               InputScreen(pi)
                           } else when (route) {
-                              // ================= ANA MENÜ =================
                               "home" -> Screen("Kutbi") {
                                   item { Item(if (running) s("ui_status_on") else s("ui_status_off")) { toggleService() } }
                                   item { Item(s("ui_diag"), diag, 7) { route = "diag" } }
@@ -1385,7 +1373,6 @@ jobs:
                               "prayer_visual" -> PrayerVisualScreen(prefs, lang) { k -> s(k) }
                               "hijri_visual" -> HijriVisualScreen(prefs, lang) { k -> s(k) }
 
-                              // ================= KOMUTLAR =================
                               "cmds" -> Screen(s("ui_commands")) {
                                   item { Item(s("ui_add_custom")) {
                                       ask(s("ui_type_cmd")) { c -> ask(s("ui_type_reply")) { r ->
@@ -1413,7 +1400,7 @@ jobs:
                                       item { Item(s("ui_edit_cmd")) { askEdit(s("ui_type_cmd"), o.optString("c")) { v -> o.put("c", v); prefs.saveArr("custom", a) } } }
                                       item { Item(s("ui_edit_reply")) { askEdit(s("ui_type_reply"), o.optString("r")) { v -> o.put("r", v); prefs.saveArr("custom", a) } } }
                                       item { Item(s("ui_delete")) {
-                                          val n = org.json.JSONArray()
+                                          val n = JSONArray()
                                           for (j in 0 until a.length()) if (j != idx) n.put(a.getJSONObject(j))
                                           prefs.saveArr("custom", n); route = "cmds"
                                       } }
@@ -1446,7 +1433,6 @@ jobs:
                                   }
                               }
 
-                              // ================= AYARLAR =================
                               "settings" -> Screen(s("ui_settings")) {
                                   item { Item(s("ui_address"), prefs.address()) { askEdit(s("ui_address"), prefs.address()) { prefs.addressTerm = it } } }
                                   item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
@@ -1494,7 +1480,6 @@ jobs:
                                   item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
                               }
 
-                              // ================= NOTLAR =================
                               "notes" -> {
                                   val notes = prefs.arr("notes")
                                   Screen(s("ui_notes")) {
@@ -1514,7 +1499,30 @@ jobs:
                                       item { Text(o.optString("x"), textAlign = TextAlign.Center) }
                                       item { Item(s("ui_edit_cmd")) { askEdit(s("ui_type_text"), o.optString("t")) { v -> o.put("t", v); prefs.saveArr("notes", a) } } }
                                       item { Item(s("ui_delete")) {
-                                          val n = org.json.JSONArray()
+                                          val n = JSONArray()
                                           for (j in 0 until a.length()) if (j != idx) n.put(a.getJSONObject(j))
                                           prefs.saveArr("notes", n); route = "notes"
-                                     
+                                      } }
+                                  }
+                              }
+                              else -> Screen("Kutbi") {
+                                  item { Item(s("ui_back")) { route = "home" } }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          KUTBI_EOF
+
+      - name: APK derle
+        run: |
+          set -e
+          cd kutbi_src
+          gradle assembleDebug --stacktrace
+
+      - name: APK dosyasini yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kutbi-debug-apk
+          path: kutbi_src/app/build/outputs/apk/debug/*.apk
