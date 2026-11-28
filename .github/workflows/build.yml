@@ -97,7 +97,8 @@ jobs:
               <application
                   android:name=".KutbiApp"
                   android:allowBackup="true"
-                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
                   android:label="@string/app_name"
                   android:supportsRtl="true"
                   android:theme="@style/Theme.Kutbi">
@@ -426,6 +427,15 @@ jobs:
                   const val ACTION_SPEAK = "com.kutbi.SPEAK"
                   const val ACTION_SYNC = "com.kutbi.SYNC"
                   @Volatile var listening = false
+                  @Volatile var lastHeard = ""
+                  @Volatile var lastErr = ""      // anahtar: diag_* ya da boş
+                  @Volatile var lastErrCode = 0
+                  fun diag(lang: String): String = when {
+                      !listening -> L.t(lang, "diag_off")
+                      lastErr.isNotEmpty() -> L.t(lang, lastErr) + (if (lastErrCode != 0) " ($lastErrCode)" else "")
+                      lastHeard.isNotEmpty() -> L.t(lang, "diag_heard") + ": " + lastHeard
+                      else -> L.t(lang, "diag_wait")
+                  }
               }
 
               private val main = Handler(Looper.getMainLooper())
@@ -482,6 +492,7 @@ jobs:
                   ensureForeground()
                   if (listening) return
                   listening = true
+                  lastHeard = ""; lastErr = ""; lastErrCode = 0
                   prefs.serviceOn = true
                   registerPower()
                   registerNetwork()
@@ -489,6 +500,7 @@ jobs:
                   main.post(tickRunnable)
                   if (DataSync.needsSync(prefs)) sync(false) {}
                   Ops.vibrate(this, longArrayOf(0, 120))
+                  say(L.t(prefs.lang, "svc_started"))
                   scheduleListen(500)
               }
 
@@ -532,6 +544,12 @@ jobs:
 
               private fun startRecognizer() {
                   if (!listening || speaking) return
+                  if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      lastErr = "diag_perm"; lastErrCode = 0; scheduleListen(5000); return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      lastErr = "diag_noservice"; lastErrCode = 0; scheduleListen(8000); return
+                  }
                   try {
                       if (recognizer == null) {
                           recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
@@ -542,7 +560,6 @@ jobs:
                           putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                           putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-                          putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                           // "Kutbi" kelimesini tanıma ipucu olarak ver (Android 13+)
@@ -570,6 +587,14 @@ jobs:
                   override fun onEvent(eventType: Int, params: Bundle?) {}
 
                   override fun onError(error: Int) {
+                      lastErrCode = error
+                      lastErr = when (error) {
+                          SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> { lastErrCode = 0; "" }
+                          12, 13 -> "diag_lang"
+                          SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "diag_net"
+                          SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "diag_perm"
+                          else -> lastErr
+                      }
                       when (error) {
                           SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> { shutdown(); return }
                           SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT, SpeechRecognizer.ERROR_SERVER -> {
@@ -577,12 +602,16 @@ jobs:
                               recreateRecognizer()
                               scheduleListen(1500)
                           }
+                          12, 13 -> scheduleListen(6000)
                           else -> scheduleListen(gap())   // sessizlik / eşleşme yok: sessizce yeniden dinle
                       }
                   }
 
                   override fun onResults(results: Bundle?) {
                       val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+                      lastErr = ""; lastErrCode = 0
+                      list.firstOrNull()?.let { lastHeard = it }
+                      if (list.any { Util.WAKE.containsMatchIn(Util.fold(it)) }) Ops.vibrate(this@KutbiService, longArrayOf(0, 40))
                       try { router.onSpeech(list) } catch (e: Exception) { }
                       if (!speaking) scheduleListen(gap())
                   }
@@ -819,6 +848,16 @@ jobs:
                   "charge_off" to arrayOf("Şarj kesildi yüzde {p}.", "Unplugged, {p} percent.", "توقف الشحن {p} بالمئة."),
 
                   // ---- arayüz ----
+                  "svc_started" to arrayOf("Kutbi aktif.", "Kutbi is on.", "قطبي يعمل."),
+                  "ui_ok" to arrayOf("Tamam", "OK", "موافق"),
+                  "ui_diag" to arrayOf("Durum", "Status", "الحالة"),
+                  "diag_off" to arrayOf("Kapalı", "Off", "متوقف"),
+                  "diag_wait" to arrayOf("Dinliyor… henüz bir şey duymadı", "Listening… nothing heard yet", "يستمع… لم يسمع شيئا بعد"),
+                  "diag_heard" to arrayOf("Duydu", "Heard", "سمع"),
+                  "diag_noservice" to arrayOf("Ses tanıma servisi yok", "No speech service", "لا توجد خدمة تعرف"),
+                  "diag_lang" to arrayOf("Dil paketi yok (Google ses ayarları)", "Language pack missing", "حزمة اللغة غير متوفرة"),
+                  "diag_net" to arrayOf("Ses tanıma için internet gerekebilir", "Speech may need internet", "قد يلزم الإنترنت"),
+                  "diag_perm" to arrayOf("Mikrofon izni yok", "No mic permission", "لا يوجد إذن المايكروفون"),
                   "ui_status_on" to arrayOf("Dinleniyor – Kapat", "Listening – Stop", "يستمع – إيقاف"),
                   "ui_status_off" to arrayOf("Kapalı – Başlat", "Off – Start", "متوقف – ابدأ"),
                   "ui_commands" to arrayOf("Komutlar ve cevaplar", "Commands & replies", "الأوامر والردود"),
@@ -960,6 +999,7 @@ jobs:
           import android.os.PowerManager
           import android.provider.Settings
           import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.compose.setContent
           import androidx.activity.result.contract.ActivityResultContracts
@@ -969,6 +1009,11 @@ jobs:
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.text.BasicTextField
+          import androidx.compose.ui.graphics.SolidColor
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.unit.sp
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
@@ -1024,7 +1069,9 @@ jobs:
               var route by routeState
               var arg by remember { mutableStateOf("") }
               var running by remember { mutableStateOf(KutbiService.listening) }
-              LaunchedEffect(Unit) { while (true) { running = KutbiService.listening; delay(800) } }
+              var diag by remember { mutableStateOf("") }
+              LaunchedEffect(Unit) { while (true) { running = KutbiService.listening; diag = KutbiService.diag(prefs.lang); delay(800) } }
+              var pendingInput by remember { mutableStateOf<Pair<String, (String) -> Unit>?>(null) }
 
               val speaker = remember { Speaker(ctx, prefs) }
               DisposableEffect(Unit) { onDispose { speaker.shutdown() } }
@@ -1043,11 +1090,16 @@ jobs:
                   bump()
               }
               fun ask(label: String, cb: (String) -> Unit) {
-                  textCb = cb
-                  val ri = RemoteInput.Builder("t").setLabel(label).build()
-                  val i = RemoteInputIntentHelper.createActionRemoteInputIntent()
-                  RemoteInputIntentHelper.putRemoteInputsExtra(i, listOf(ri))
-                  textLauncher.launch(i)
+                  try {
+                      textCb = cb
+                      val ri = RemoteInput.Builder("t").setLabel(label).build()
+                      val i = RemoteInputIntentHelper.createActionRemoteInputIntent()
+                      RemoteInputIntentHelper.putRemoteInputsExtra(i, listOf(ri))
+                      textLauncher.launch(i)
+                  } catch (e: Exception) {
+                      // Saat dışı cihazlarda (telefon) yazı girişi uygulamanın kendi ekranıyla yapılır
+                      pendingInput = label to cb
+                  }
               }
               fun requestPerms() {
                   permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS,
@@ -1105,7 +1157,26 @@ jobs:
                       horizontalAlignment = Alignment.CenterHorizontally) {
                       item { ListHeader { Text(title, textAlign = TextAlign.Center) } }
                       content()
-                      if (backTo != null) item { Item(s("ui_back")) { route = backTo } }
+                  }
+              }
+
+              fun parentOf(r: String): String? = when (r) { "home" -> null; "cmd", "custom" -> "cmds"; "note" -> "notes"; else -> "home" }
+              BackHandler(enabled = route != "home" || pendingInput != null) {
+                  if (pendingInput != null) pendingInput = null else parentOf(route)?.let { route = it }
+              }
+
+              @Composable
+              fun InputScreen(label: String, onDone: (String) -> Unit) {
+                  var text by remember { mutableStateOf("") }
+                  ScalingLazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                      item { ListHeader { Text(label, textAlign = TextAlign.Center) } }
+                      item {
+                          BasicTextField(value = text, onValueChange = { text = it },
+                              textStyle = TextStyle(color = MaterialTheme.colors.onBackground, fontSize = 16.sp),
+                              cursorBrush = SolidColor(MaterialTheme.colors.primary),
+                              modifier = Modifier.fillMaxWidth().background(MaterialTheme.colors.surface).padding(10.dp))
+                      }
+                      item { Item(s("ui_ok")) { onDone(text) } }
                   }
               }
 
@@ -1116,10 +1187,15 @@ jobs:
                           if (rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr
                   ) {
                       Box0 {
-                          when (route) {
+                          val pi = pendingInput
+                          if (pi != null) {
+                              InputScreen(pi.first) { v -> pendingInput = null; if (v.isNotBlank()) pi.second(v.trim()); bump() }
+                          } else when (route) {
                               // ================= ANA MENÜ =================
                               "home" -> Screen("Kutbi", null) {
                                   item { Item(if (running) s("ui_status_on") else s("ui_status_off")) { toggleService() } }
+                                  item { Item(s("ui_diag"), diag) { bump() } }
+                                  item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
                                   item { Item(s("ui_commands")) { route = "cmds" } }
                                   item { Item(s("ui_items")) { route = "items" } }
                                   item { Item(s("ui_notes")) { route = "notes" } }
@@ -1129,6 +1205,12 @@ jobs:
                                   } }
                                   item { Item(s("ui_stealth_open")) { ctx.startActivity(Intent(ctx, StealthActivity::class.java)) } }
                                   item { Item(s("ui_perms")) { route = "perms" } }
+                              }
+
+                              "lang" -> Screen(s("ui_lang"), "home") {
+                                  for (code in listOf("tr", "ar", "en")) {
+                                      item { Item(L.langNames[code] ?: code, if (code == lang) "✓" else null) { prefs.lang = code; bump() } }
+                                  }
                               }
 
                               // ================= KOMUTLAR =================
@@ -1184,9 +1266,7 @@ jobs:
                               // ================= AYARLAR =================
                               "settings" -> Screen(s("ui_settings"), "home") {
                                   item { Item(s("ui_address"), prefs.address()) { ask(s("ui_address")) { prefs.addressTerm = it } } }
-                                  item { Item(s("ui_lang"), L.langNames[lang]) {
-                                      val order = listOf("tr", "ar", "en"); prefs.lang = order[(order.indexOf(lang) + 1) % 3]; bump()
-                                  } }
+                                  item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
                                   item { Item(s("ui_theme"), L.themeNames[lang]?.get(prefs.theme)) { prefs.theme = (prefs.theme + 1) % 5; bump() } }
                                   item { Item(s("ui_menu_style"), s("ui_menu_style_${prefs.menuStyle}")) { prefs.menuStyle = (prefs.menuStyle + 1) % 2; bump() } }
                                   item { Item(s("ui_voice"), "${prefs.voiceIdx + 1} / 10") { prefs.voiceIdx = (prefs.voiceIdx + 1) % 10; bump(); speaker.speak(s("ui_voice_sample")) } }
@@ -1270,7 +1350,7 @@ jobs:
                                       item { Item(s("ui_perm_battery"), st(pm.isIgnoringBatteryOptimizations(ctx.packageName))) {
                                           openSettings(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                                       } }
-                                      item { Item(s("ui_back") + " ⟳") { bump() } }
+                                      item { Item("⟳") { bump() } }
                                   }
                               }
                               else -> { route = "home" }
@@ -2226,6 +2306,8 @@ jobs:
               private val callbacks = HashMap<String, (() -> Unit)?>()
               private var counter = 0
               private var queued: Pair<String, (() -> Unit)?>? = null
+              private val pitchMul = floatArrayOf(0.82f, 0.88f, 0.76f, 0.92f, 0.80f, 0.86f, 0.74f, 0.90f, 0.78f, 0.84f)
+              private val rateMul = floatArrayOf(1.00f, 0.97f, 1.03f, 0.95f, 1.00f, 1.02f, 0.98f, 1.04f, 0.96f, 1.00f)
 
               override fun onInit(status: Int) {
                   ready = status == TextToSpeech.SUCCESS
@@ -2251,14 +2333,16 @@ jobs:
                       t.voices?.filter { it.locale.language == loc.language }?.sortedBy { it.name } ?: emptyList()
                   } catch (e: Exception) { emptyList() }
                   val idx = prefs.voiceIdx.coerceIn(0, 9)
-                  var pm = 1f
-                  if (voices.isNotEmpty()) {
-                      val n = voices.size
-                      try { t.setVoice(voices[idx % n]) } catch (e: Exception) { }
-                      pm = 1f - 0.04f * (idx / n)
+                  // Kadın sesi olduğu isminden anlaşılanları ele (Android cinsiyet bilgisi vermez)
+                  val bad = listOf("female", "smtf", "-sf", "_sf", "-f0", "_f0")
+                  val male = voices.filter { v -> bad.none { v.name.lowercase().contains(it) } }
+                  val pool = if (male.isNotEmpty()) male else voices
+                  if (pool.isNotEmpty()) {
+                      try { t.setVoice(pool[idx % pool.size]) } catch (e: Exception) { }
                   }
-                  t.setSpeechRate(prefs.rate)
-                  t.setPitch((prefs.pitch * pm).coerceIn(0.5f, 2f))
+                  // 10 ayrı erkek tonu: hepsi kalın perde, her biri farklı perde ve hız
+                  t.setSpeechRate((prefs.rate * rateMul[idx]).coerceIn(0.4f, 2.5f))
+                  t.setPitch((prefs.pitch * pitchMul[idx]).coerceIn(0.5f, 2f))
               }
 
               fun speak(text: String, done: (() -> Unit)? = null) {
@@ -2477,6 +2561,54 @@ jobs:
                   return hh to m
               }
           }
+          KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher_foreground.xml')"
+          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' <<'KUTBI_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:pathData="M35,28 L48,28 L48,80 L35,80 Z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient android:startX="35" android:startY="28" android:endX="83" android:endY="80"
+                          android:startColor="#7DF9EC" android:endColor="#14B8A6" />
+                  </aapt:attr>
+              </path>
+              <path android:pathData="M67,28 L83,28 L46,65 L46,49 Z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient android:startX="35" android:startY="28" android:endX="83" android:endY="80"
+                          android:startColor="#7DF9EC" android:endColor="#14B8A6" />
+                  </aapt:attr>
+              </path>
+              <path android:pathData="M67,80 L83,80 L46,43 L46,59 Z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient android:startX="35" android:startY="28" android:endX="83" android:endY="80"
+                          android:startColor="#7DF9EC" android:endColor="#14B8A6" />
+                  </aapt:attr>
+              </path>
+          </vector>
+          KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/res/mipmap-anydpi/ic_launcher.xml')"
+          cat > 'app/src/main/res/mipmap-anydpi/ic_launcher.xml' <<'KUTBI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/res/mipmap-anydpi/ic_launcher_round.xml')"
+          cat > 'app/src/main/res/mipmap-anydpi/ic_launcher_round.xml' <<'KUTBI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/colors.xml')"
+          cat > 'app/src/main/res/values/colors.xml' <<'KUTBI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#062B2A</color>
+          </resources>
           KUTBI_EOF
           mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
           cat > 'app/src/main/res/values/strings.xml' <<'KUTBI_EOF'
