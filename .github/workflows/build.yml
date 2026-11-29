@@ -30,8 +30,8 @@ jobs:
 
               defaultConfig {
                   applicationId = "com.kutbi.watch"
-                  minSdk = 30
-                  targetSdk = 33
+                  minSdk = 30          // Wear OS 3+
+                  targetSdk = 33       // Galaxy Watch5 Pro = Wear OS 4 (Android 13)
                   versionCode = 1
                   versionName = "1.0"
               }
@@ -113,6 +113,7 @@ jobs:
                       android:name="com.google.android.wearable.standalone"
                       android:value="true" />
 
+                  <!-- Ayarlar / ana arayüz -->
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -122,6 +123,14 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <!-- Normal saat gibi görünen sessiz mod (mors "ses" burada algılanır) -->
+                  <activity
+                      android:name=".StealthActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="false" />
 
                   <service
                       android:name=".KutbiService"
@@ -138,6 +147,81 @@ jobs:
               </application>
           </manifest>
           KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Activities.kt')"
+          cat > 'app/src/main/java/com/kutbi/watch/Activities.kt' <<'KUTBI_EOF'
+          package com.kutbi.watch
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.core.content.ContextCompat
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /**
+           * Normal saat gibi görünen sade ekran. Ekrana "ses" mors kodu (3 – 1 – 3 dokunuş, gruplar arası
+           * kısa duraklama) girilince ses kaydı sessizce başlar/biter; ekranda hiçbir kayıt göstergesi yoktur.
+           * Hızlı 3 dokunuş kuralıyla çakışmaması için kapatmak için geri tuşunu kullanın.
+           */
+          class StealthActivity : ComponentActivity() {
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var tv: TextView
+              private val groups = ArrayList<Int>()
+              private var cur = 0
+              private var last = 0L
+              private val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+              private val clockTick = object : Runnable {
+                  override fun run() { tv.text = fmt.format(Date()); h.postDelayed(this, 10_000) }
+              }
+
+              private val evaluate = Runnable {
+                  if (cur > 0) groups.add(cur)
+                  cur = 0
+                  if (groups == listOf(3, 1, 3)) {
+                      ContextCompat.startForegroundService(this,
+                          Intent(this, KutbiService::class.java).setAction(KutbiService.ACTION_TOGGLE_REC))
+                  }
+                  groups.clear()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  tv = TextView(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      setTextColor(Color.WHITE)
+                      textSize = 44f
+                      gravity = Gravity.CENTER
+                  }
+                  setContentView(tv)
+                  clockTick.run()
+              }
+
+              override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+                  if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                      val t = SystemClock.uptimeMillis()
+                      if (cur > 0 && t - last > 600) { groups.add(cur); cur = 0 }
+                      cur++
+                      last = t
+                      h.removeCallbacks(evaluate)
+                      h.postDelayed(evaluate, 1300)
+                  }
+                  return super.dispatchTouchEvent(e)
+              }
+
+              override fun onDestroy() { h.removeCallbacksAndMessages(null); super.onDestroy() }
+          }
+          KUTBI_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/DataSync.kt')"
           cat > 'app/src/main/java/com/kutbi/watch/DataSync.kt' <<'KUTBI_EOF'
           package com.kutbi.watch
@@ -151,6 +235,12 @@ jobs:
           import java.util.Calendar
           import java.util.Locale
 
+          /**
+           * İnternetten bir kez çekilip çevrimdışı saklanan veriler:
+           *  - Hicri takvim: 12 ay ileri
+           *  - Namaz vakitleri: bu ay + gelecek ay (ülke/il/ilçe ayarına göre)
+           * Kaynak: Aladhan API (api.aladhan.com)
+           */
           object DataSync {
               private fun fmt() = SimpleDateFormat("yyyy-MM-dd", Locale.US)
               fun key(c: Calendar = Calendar.getInstance()): String = fmt().format(c.time)
@@ -158,9 +248,11 @@ jobs:
                   val c = Calendar.getInstance(); c.add(Calendar.DAY_OF_MONTH, n); return key(c)
               }
 
+              /** Sırayla: İmsak, Güneş, Öğle, İkindi, Akşam, Yatsı ("HH:mm") */
               fun prayers(p: Prefs, dayKey: String): List<String>? =
                   p.obj("prayers").optString(dayKey, "").takeIf { it.isNotEmpty() }?.split(",")
 
+              /** (gün, ay numarası 1-12, yıl) ya da veri bittiyse null */
               fun hijri(p: Prefs): Triple<Int, Int, Int>? {
                   purge(p)
                   val s = p.obj("hijri").optString(dayKeyPlus(p.hijriAdj), "")
@@ -169,11 +261,13 @@ jobs:
                   return Triple(x[0].toInt(), x[1].toInt(), x[2].toInt())
               }
 
+              /** Geçmiş günlerin verisini sil. */
               fun purge(p: Prefs) {
                   val limit = dayKeyPlus(-2)
+                  val hLimit = dayKeyPlus(-40)
                   for (name in listOf("hijri", "prayers")) {
                       val o = p.obj(name)
-                      val dead = o.keys().asSequence().filter { it < limit }.toList()
+                      val dead = o.keys().asSequence().filter { it < (if (name == "hijri") hLimit else limit) }.toList()
                       if (dead.isNotEmpty()) { dead.forEach { o.remove(it) }; p.saveObj(name, o) }
                   }
               }
@@ -193,6 +287,7 @@ jobs:
               @Volatile var lastHijriOk = false
               @Volatile var lastPrayerOk = false
 
+              /** run() sonrası kullanıcıya gösterilecek metin anahtarı. */
               fun resultKey(p: Prefs): String = when {
                   lastHijriOk && (lastPrayerOk || p.city.isBlank()) -> "sync_ok"
                   lastHijriOk -> "sync_partial_prayer"
@@ -202,13 +297,15 @@ jobs:
 
               private fun gKey(dmy: String): String { val x = dmy.split("-"); return "${x[2]}-${x[1]}-${x[0]}" }
 
+              /** Arka plan thread'inde çağır. Başarılıysa true. */
               fun run(ctx: Context, p: Prefs): Boolean {
                   var hijriOk = false
                   var prayerOk = false
                   try {
                       val hj = p.obj("hijri")
                       val c = Calendar.getInstance()
-                      for (i in 0 until 12) {
+                      c.add(Calendar.MONTH, -1)
+                      for (i in 0 until 13) {
                           val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
                           val data = JSONObject(get("https://api.aladhan.com/v1/gToHCalendar/$mo/$y")).getJSONArray("data")
                           for (j in 0 until data.length()) {
@@ -221,7 +318,7 @@ jobs:
                       }
                       p.saveObj("hijri", hj)
                       hijriOk = true
-                  } catch (e: Exception) { }
+                  } catch (e: Exception) { /* çevrimdışı olabilir */ }
 
                   if (p.city.isNotBlank()) {
                       try {
@@ -229,7 +326,7 @@ jobs:
                           val addr = listOf(p.district, p.city, p.country).filter { it.isNotBlank() }.joinToString(", ")
                           val enc = URLEncoder.encode(addr, "UTF-8")
                           val turkey = Util.fold(p.country).let { it.contains("turk") }
-                          val method = if (turkey) 13 else 3
+                          val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
                           val c = Calendar.getInstance()
                           for (i in 0 until 2) {
                               val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
@@ -302,16 +399,21 @@ jobs:
           import androidx.core.content.ContextCompat
           import java.util.Calendar
 
+          /**
+           * Kutbi'nin kalbi: ön plan servisi. Sürekli dinler, yalnızca "Kutbi" uyandırma kelimesinden
+           * sonraki komutu işler. Kapatılınca mikrofon da, dinleme de tamamen durur (pil harcamaz).
+           */
           class KutbiService : Service(), Router.Host, SensorEventListener {
 
               companion object {
                   const val ACTION_START = "com.kutbi.START"
                   const val ACTION_STOP = "com.kutbi.STOP"
+                  const val ACTION_TOGGLE_REC = "com.kutbi.TOGGLE_REC"
                   const val ACTION_SPEAK = "com.kutbi.SPEAK"
                   const val ACTION_SYNC = "com.kutbi.SYNC"
                   @Volatile var listening = false
                   @Volatile var lastHeard = ""
-                  @Volatile var lastErr = ""
+                  @Volatile var lastErr = ""      // anahtar: diag_* ya da boş
                   @Volatile var lastErrCode = 0
                   @Volatile var lastSaid = ""
                   @Volatile var lastTts = ""
@@ -353,6 +455,16 @@ jobs:
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   when (intent?.action) {
                       ACTION_STOP -> { shutdown(); return START_NOT_STICKY }
+                      ACTION_TOGGLE_REC -> {
+                          ensureForeground()
+                          if (recorder.active) {
+                              recStop(); Ops.vibrate(this, longArrayOf(0, 80, 120, 80))
+                              if (!listening) stopSelf()
+                          } else {
+                              if (recStart()) Ops.vibrate(this, longArrayOf(0, 300))
+                              else Ops.vibrate(this, longArrayOf(0, 60, 60, 60, 60, 60))
+                          }
+                      }
                       ACTION_SPEAK -> {
                           ensureForeground()
                           say(intent?.getStringExtra("text") ?: "") { if (!listening && !recorder.active) stopSelf() }
@@ -366,6 +478,7 @@ jobs:
                   return if (listening) START_STICKY else START_NOT_STICKY
               }
 
+              // ---------------------------------------------------------------- dinleme modu
               private fun startListeningMode() {
                   ensureForeground()
                   if (listening) return
@@ -406,11 +519,12 @@ jobs:
                   foregroundStarted = true
               }
 
+              // ---------------------------------------------------------------- ses tanıma döngüsü
               private val listenRunnable = Runnable { startRecognizer() }
 
               private fun scheduleListen(delayMs: Long) {
                   main.removeCallbacks(listenRunnable)
-                  if (listening && !speaking) main.postDelayed(listenRunnable, delayMs)
+                  if (listening && !speaking && !recorder.active) main.postDelayed(listenRunnable, delayMs)
               }
 
               private fun gap(): Long = if (prefs.powerSave) 2500L else 250L
@@ -418,7 +532,7 @@ jobs:
               private fun langTag() = when (prefs.lang) { "ar" -> "ar-SA"; "en" -> "en-US"; else -> "tr-TR" }
 
               private fun startRecognizer() {
-                  if (!listening || speaking) return
+                  if (!listening || speaking || recorder.active) return
                   if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                       lastErr = "diag_perm"; lastErrCode = 0; scheduleListen(5000); return
                   }
@@ -437,6 +551,7 @@ jobs:
                           putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                           putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                          // "Kutbi" kelimesini tanıma ipucu olarak ver (Android 13+)
                           putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, arrayListOf("Kutbi", "Kutbi saat kaç", "Kutbi not al"))
                       }
                       recognizer?.startListening(i)
@@ -477,7 +592,7 @@ jobs:
                               scheduleListen(1500)
                           }
                           12, 13 -> scheduleListen(6000)
-                          else -> scheduleListen(gap())
+                          else -> scheduleListen(gap())   // sessizlik / eşleşme yok: sessizce yeniden dinle
                       }
                   }
 
@@ -490,12 +605,13 @@ jobs:
                   }
               }
 
+              // ---------------------------------------------------------------- Router.Host
               override fun say(text: String, then: (() -> Unit)?) {
                   if (text.isBlank()) { then?.invoke(); return }
                   lastSaid = text
                   speaking = true
                   main.removeCallbacks(listenRunnable)
-                  try { recognizer?.cancel() } catch (e: Exception) { }
+                  try { recognizer?.cancel() } catch (e: Exception) { }   // kendi sesini duymasın
                   speaker.speak(text) {
                       speaking = false
                       then?.invoke()
@@ -503,8 +619,17 @@ jobs:
                   }
               }
 
-              override fun recStart(): Boolean = recorder.start()
-              override fun recStop(): Boolean = recorder.stop()
+              // Kayıt sürerken ses tanıma duraklar (mikrofon çakışması kaydı bozmasın)
+              override fun recStart(): Boolean {
+                  val ok = recorder.start()
+                  if (ok) { main.removeCallbacks(listenRunnable); try { recognizer?.cancel() } catch (e: Exception) { } }
+                  return ok
+              }
+              override fun recStop(): Boolean {
+                  val ok = recorder.stop()
+                  if (ok) scheduleListen(600)
+                  return ok
+              }
               override fun recActive(): Boolean = recorder.active
 
               override fun shutdown() {
@@ -522,6 +647,7 @@ jobs:
               }
 
               override fun powerSave(on: Boolean) {
+                  // Sistem pil tasarrufu: yalnızca adb ile WRITE_SECURE_SETTINGS verildiyse çalışır.
                   try { Settings.Global.putInt(contentResolver, "low_power", if (on) 1 else 0) } catch (e: Exception) { }
                   if (on) unregisterSteps() else registerSteps()
               }
@@ -538,6 +664,7 @@ jobs:
 
               override fun langChanged() { try { recognizer?.cancel() } catch (e: Exception) { }; recreateRecognizer() }
 
+              // ---------------------------------------------------------------- şarj anonsu
               private fun registerPower() {
                   val rx = object : BroadcastReceiver() {
                       override fun onReceive(c: Context, i: Intent) {
@@ -555,6 +682,7 @@ jobs:
                   powerRx = rx
               }
 
+              // ---------------------------------------------------------------- internet gelince veri güncelle
               private fun registerNetwork() {
                   val cm = getSystemService(ConnectivityManager::class.java)
                   val cb = object : ConnectivityManager.NetworkCallback() {
@@ -565,6 +693,7 @@ jobs:
                   try { cm.registerDefaultNetworkCallback(cb); netCb = cb } catch (e: Exception) { }
               }
 
+              // ---------------------------------------------------------------- adım sayar
               private fun registerSteps() {
                   val sm = getSystemService(SensorManager::class.java)
                   sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let {
@@ -609,7 +738,9 @@ jobs:
           cat > 'app/src/main/java/com/kutbi/watch/L.kt' <<'KUTBI_EOF'
           package com.kutbi.watch
 
+          /** Üç dilli cevap metinleri, komut cümleleri ve arayüz yazıları. */
           object L {
+              /** (dil, anahtar) -> kullanıcının düzenlediği cevap */
               var userOverride: ((String, String) -> String?)? = null
 
               fun idx(lang: String) = when (lang) { "en" -> 1; "ar" -> 2; else -> 0 }
@@ -643,16 +774,43 @@ jobs:
 
               val langNames = mapOf("tr" to "Türkçe", "en" to "English", "ar" to "العربية")
 
-              /** Ayarlarda döngüsel seçilen ses motoru etiketleri: auto / samsung / google / system */
-              val engineNames = mapOf(
-                  "tr" to listOf("Otomatik (Samsung öncelik)", "Samsung", "Google", "Sistem varsayılanı"),
-                  "en" to listOf("Automatic (prefer Samsung)", "Samsung", "Google", "System default"),
-                  "ar" to listOf("تلقائي (الأولوية لسامسونج)", "سامسونج", "جوجل", "افتراضي النظام"))
-              val engineOrder = listOf("auto", "samsung", "google", "system")
-
+              // anahtar -> [tr, en, ar]
               private val S: Map<String, Array<String>> = mapOf(
                   "defAddress" to arrayOf("Efendim", "Sir", "سيدي"),
                   "listening" to arrayOf("Dinliyorum {a}.", "I'm listening, {a}.", "أنا أسمعك يا {a}."),
+                  "feature_off" to arrayOf("Bu özellik kapalı {a}.", "That feature is turned off, {a}.", "هذه الميزة معطلة يا {a}."),
+                  "ui_features" to arrayOf("Özellikler", "Features", "الميزات"),
+                  "ui_feat_hint" to arrayOf("Kapattığın özellik sesle çalışmaz", "Turned-off features ignore voice commands", "الميزات المعطلة لا تستجيب للأوامر الصوتية"),
+                  "ui_sec_tools" to arrayOf("ARAÇLAR", "TOOLS", "أدوات"),
+                  "ui_sec_control" to arrayOf("KONTROL", "CONTROL", "تحكم"),
+                  "ui_sec_general" to arrayOf("GENEL", "GENERAL", "عام"),
+                  "ui_sec_voice" to arrayOf("SES", "VOICE", "الصوت"),
+                  "ui_sec_loc" to arrayOf("KONUM VE VERİ", "LOCATION & DATA", "الموقع والبيانات"),
+                  "ui_sec_adv" to arrayOf("GELİŞMİŞ", "ADVANCED", "متقدم"),
+                  "ui_sec_listen" to arrayOf("DİNLEME", "LISTENING", "الاستماع"),
+                  "ui_all_on" to arrayOf("Hepsini aç", "Enable all", "تفعيل الكل"),
+                  "ui_next" to arrayOf("SIRADAKİ", "NEXT", "التالي"),
+                  "ui_today" to arrayOf("BUGÜN", "TODAY", "اليوم"),
+                  "f_time" to arrayOf("Saat ve tarih", "Time & date", "الوقت والتاريخ"),
+                  "f_hijri" to arrayOf("Hicri tarih", "Hijri date", "التاريخ الهجري"),
+                  "f_prayer" to arrayOf("Namaz vakitleri", "Prayer times", "أوقات الصلاة"),
+                  "f_sw" to arrayOf("Kronometre", "Stopwatch", "ساعة الإيقاف"),
+                  "f_cd" to arrayOf("Geri sayım", "Countdown", "العد التنازلي"),
+                  "f_alarm" to arrayOf("Alarm", "Alarms", "المنبه"),
+                  "f_remind" to arrayOf("Hatırlatıcı", "Reminders", "التذكيرات"),
+                  "f_flash" to arrayOf("Fener", "Flashlight", "المصباح"),
+                  "f_bright" to arrayOf("Parlaklık", "Brightness", "السطوع"),
+                  "f_vol" to arrayOf("Ses seviyesi", "Volume", "مستوى الصوت"),
+                  "f_rec" to arrayOf("Ses kaydı", "Voice recording", "تسجيل الصوت"),
+                  "f_notes" to arrayOf("Notlar", "Notes", "الملاحظات"),
+                  "f_music" to arrayOf("Müzik", "Music", "الموسيقى"),
+                  "f_steps" to arrayOf("Adım sayar", "Steps", "الخطوات"),
+                  "f_heart" to arrayOf("Nabız", "Heart rate", "النبض"),
+                  "f_exercise" to arrayOf("Egzersiz", "Exercise", "التمرين"),
+                  "f_power" to arrayOf("Güç tasarrufu", "Power saving", "توفير الطاقة"),
+                  "f_lang" to arrayOf("Dil değiştirme", "Language switch", "تغيير اللغة"),
+                  "f_sync" to arrayOf("Veri güncelleme", "Data update", "تحديث البيانات"),
+                  "f_custom" to arrayOf("Özel sohbet", "Custom chat", "المحادثة المخصصة"),
                   "unknown" to arrayOf("Anlayamadım {a}.", "Sorry, I didn't get that, {a}.", "لم أفهم يا {a}."),
                   "need_time" to arrayOf("Saati anlayamadım {a}, tekrar söyler misiniz?", "I couldn't understand the time, {a}. Please say it again.", "لم أفهم الوقت يا {a}، أعد من فضلك."),
                   "time" to arrayOf("Saat {t} {a}.", "It's {t}, {a}.", "الساعة {t} يا {a}."),
@@ -740,12 +898,32 @@ jobs:
                   "ui_vol" to arrayOf("Medya sesi", "Media volume", "مستوى الصوت"),
                   "ui_sw" to arrayOf("Kronometre", "Stopwatch", "المؤقت"),
                   "ui_clear" to arrayOf("Temizle", "Clear", "مسح"),
-                  "diag_tts_lang" to arrayOf("Ses motoru bu dili okuyamıyor (başka bir dile geçildi)", "Speech engine lacks this language (switched to another)", "محرك الصوت لا يدعم اللغة (تم التبديل)"),
+                  "diag_tts_lang" to arrayOf("Ses motoru bu dili okuyamıyor (saatte Türkçe ses paketi yükleyin)", "Speech engine lacks this language", "محرك الصوت لا يدعم اللغة"),
                   "sync_fail" to arrayOf("Güncellenemedi, internet bağlantısını kontrol edin.", "Update failed. Check the internet connection.", "فشل التحديث، تحقق من الإنترنت."),
                   "bye" to arrayOf("Görüşürüz {a}.", "See you, {a}.", "إلى اللقاء يا {a}."),
                   "charge_on" to arrayOf("Şarj oluyor yüzde {p}.", "Charging, {p} percent.", "جار الشحن {p} بالمئة."),
                   "charge_off" to arrayOf("Şarj kesildi yüzde {p}.", "Unplugged, {p} percent.", "توقف الشحن {p} بالمئة."),
+
+                  // ---- arayüz ----
                   "svc_started" to arrayOf("Kutbi aktif.", "Kutbi is on.", "قطبي يعمل."),
+                  "ui_voices" to arrayOf("Ses paketleri (Türkçe/Arapça)", "Voice packs (Turkish/Arabic)", "حزم الصوت (تركي/عربي)"),
+                  "ui_voice_install" to arrayOf("Ses verisi indir", "Download voice data", "تنزيل بيانات الصوت"),
+                  "ui_voice_settings" to arrayOf("Ses motoru ayarlarını aç", "Open speech engine settings", "فتح إعدادات محرك الصوت"),
+                  "ui_voice_store" to arrayOf("Google ses motorunu yükle", "Install Google speech engine", "تثبيت محرك جوجل"),
+                  "ui_voice_help" to arrayOf("Dilin yanında ✗ varsa saatte o dilin sesi yok; cevaplar ekranda yazı olarak görünür. Önce motoru yükle, sonra ses verisi indir.", "A ✗ means that language has no voice; replies show as text. Install the engine first, then download voice data.", "علامة ✗ تعني عدم وجود صوت لهذه اللغة؛ تظهر الردود كنص."),
+                  "ui_lang_ok" to arrayOf("ses var", "voice available", "الصوت متوفر"),
+                  "ui_lang_no" to arrayOf("ses yok", "no voice", "لا يوجد صوت"),
+                  "ui_engine" to arrayOf("Konuşma motoru", "Speech engine", "محرك الكلام"),
+                  "ui_engine_auto" to arrayOf("Otomatik (Samsung öncelikli)", "Auto (Samsung first)", "تلقائي (سامسونج أولا)"),
+                  "diag_tts_offline" to arrayOf("İnternet yok ve çevrimdışı ses yok: Samsung motorunu seçin ya da ses verisi indirin", "Offline and no offline voice: choose Samsung engine or download voice data", "لا إنترنت ولا صوت محلي: اختر محرك سامسونج"),
+                  "ui_prayers" to arrayOf("Namaz vakitleri", "Prayer times", "أوقات الصلاة"),
+                  "ui_hijri" to arrayOf("Hicri takvim", "Hijri calendar", "التقويم الهجري"),
+                  "ui_recs" to arrayOf("Ses kayıtları", "Recordings", "التسجيلات"),
+                  "ui_rec_start" to arrayOf("Kaydı başlat", "Start recording", "ابدأ التسجيل"),
+                  "ui_rec_stop" to arrayOf("Kaydı durdur", "Stop recording", "أوقف التسجيل"),
+                  "ui_rec_active" to arrayOf("● Kayıt sürüyor (dinleme duraklar)", "● Recording (listening paused)", "● التسجيل جار (الاستماع متوقف)"),
+                  "ui_play" to arrayOf("Oynat", "Play", "تشغيل"),
+                  "ui_stop" to arrayOf("Durdur", "Stop", "إيقاف"),
                   "ui_ok" to arrayOf("Tamam", "OK", "موافق"),
                   "ui_diag" to arrayOf("Durum", "Status", "الحالة"),
                   "diag_off" to arrayOf("Kapalı", "Off", "متوقف"),
@@ -770,7 +948,7 @@ jobs:
                   "ui_menu_style" to arrayOf("Menü stili", "Menu style", "نمط القائمة"),
                   "ui_menu_style_0" to arrayOf("Geniş düğmeler", "Large chips", "أزرار كبيرة"),
                   "ui_menu_style_1" to arrayOf("Kompakt düğmeler", "Compact chips", "أزرار مدمجة"),
-                  "ui_voice" to arrayOf("Kutbi sesi (ton/perde)", "Kutbi voice (tone)", "صوت قطبي (نبرة)"),
+                  "ui_voice" to arrayOf("Kutbi sesi", "Kutbi voice", "صوت قطبي"),
                   "ui_voice_test" to arrayOf("Sesi dene", "Test voice", "جرب الصوت"),
                   "ui_voice_sample" to arrayOf("Merhaba, ben Kutbi.", "Hello, I am Kutbi.", "مرحبا، أنا قطبي."),
                   "ui_rate" to arrayOf("Konuşma hızı", "Speech rate", "سرعة الكلام"),
@@ -781,6 +959,7 @@ jobs:
                   "ui_charge_hint" to arrayOf("Yüzdeyi {p} ile yazın", "Use {p} for the percentage", "استخدم {p} للنسبة"),
                   "ui_ask_note_name" to arrayOf("Not ismi sorulsun", "Ask for note name", "اسأل عن اسم الملاحظة"),
                   "ui_rem_speak" to arrayOf("Hatırlatma sesli olsun", "Spoken reminders", "تذكير صوتي"),
+                  "ui_stealth" to arrayOf("Başlayınca saat ekranı", "Clock screen on start", "شاشة الساعة عند البدء"),
                   "ui_power" to arrayOf("Güç tasarrufu", "Power saving", "توفير الطاقة"),
                   "ui_hijri_adj" to arrayOf("Hicri gün düzeltmesi", "Hijri day adjustment", "تعديل اليوم الهجري"),
                   "ui_location" to arrayOf("Namaz konumu", "Prayer location", "موقع الصلاة"),
@@ -808,29 +987,21 @@ jobs:
                   "ui_perm_battery" to arrayOf("Pil optimizasyonunu kapat", "Disable battery optimization", "تعطيل تحسين البطارية"),
                   "ui_granted" to arrayOf("Verildi", "Granted", "ممنوح"),
                   "ui_not_granted" to arrayOf("Verilmedi", "Not granted", "غير ممنوح"),
+                  "ui_stealth_open" to arrayOf("Sessiz saat ekranını aç", "Open clock screen", "افتح شاشة الساعة"),
                   "ui_note_default" to arrayOf("Not", "Note", "ملاحظة"),
                   "ui_rec_toggle" to arrayOf("Ses kaydını başlat/durdur", "Start/stop recording", "ابدأ/أوقف التسجيل"),
                   "ui_alarm" to arrayOf("Alarm", "Alarm", "منبه"),
                   "ui_reminder" to arrayOf("Hatırlatıcı", "Reminder", "تذكير"),
-                  "ui_countdown" to arrayOf("Geri sayım", "Countdown", "عد تنازلي"),
-                  "ui_prayer_visual" to arrayOf("Namaz vakitleri (görsel)", "Prayer times (visual)", "أوقات الصلاة (مرئي)"),
-                  "ui_hijri_visual" to arrayOf("Hicri takvim (görsel)", "Hijri calendar (visual)", "التقويم الهجري (مرئي)"),
-                  "ui_show_prayer_visual" to arrayOf("Görsel namaz ekranını göster", "Show visual prayer screen", "إظهار شاشة الصلاة المرئية"),
-                  "ui_show_hijri_visual" to arrayOf("Görsel hicri ekranını göster", "Show visual Hijri screen", "إظهار شاشة الهجري المرئية"),
-                  "ui_tone_test" to arrayOf("Basit ton dene (hoparlör testi)", "Test a tone (speaker test)", "جرب نغمة (اختبار السماعة)"),
-                  "ui_tts_restart" to arrayOf("Ses motorunu yeniden başlat", "Restart speech engine", "إعادة تشغيل محرك الصوت"),
-                  "ui_tts_settings" to arrayOf("Sistem ses ayarlarını aç", "Open system speech settings", "افتح إعدادات الصوت بالنظام"),
-                  "ui_tts_engine" to arrayOf("Konuşma motoru", "Speech engine", "محرك النطق"),
-                  "ui_today" to arrayOf("Bugün", "Today", "اليوم"),
-                  "ui_next" to arrayOf("Sıradaki", "Next", "التالي"),
-                  "ui_sec_general" to arrayOf("Genel", "General", "عام"),
-                  "ui_sec_sound" to arrayOf("Ses ve konuşma", "Sound & speech", "الصوت والنطق"),
-                  "ui_sec_display" to arrayOf("Görünüm", "Appearance", "المظهر")
+                  "ui_countdown" to arrayOf("Geri sayım", "Countdown", "عد تنازلي")
               )
           }
 
           class IntentDef(val id: String, val phrases: Map<String, List<String>>, val respKey: String? = null)
 
+          /**
+           * Komut tanımları. "+" = hepsi geçmeli, "|" = alternatif cümleler.
+           * Sıralama önemli: önce özel, sonra genel eşleşenler.
+           */
           object Intents {
               private fun d(id: String, tr: String, en: String, ar: String, resp: String? = null) =
                   IntentDef(id, mapOf("tr" to tr.split('|'), "en" to en.split('|'), "ar" to ar.split('|')), resp)
@@ -895,6 +1066,7 @@ jobs:
           import android.os.Handler
           import android.os.Looper
 
+          /** Servis kapalıyken "Komut dene" ekranında kullanılan yerel Router sahibi. */
           class LocalHost(private val ctx: Context, private val prefs: Prefs, private val speaker: Speaker) : Router.Host {
               private val main = Handler(Looper.getMainLooper())
               private val recorder = Recorder(ctx)
@@ -918,408 +1090,6 @@ jobs:
               override fun langChanged() {}
           }
           KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Visuals.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/Visuals.kt' <<'KUTBI_EOF'
-          package com.kutbi.watch
-
-          import androidx.compose.foundation.Canvas
-          import androidx.compose.foundation.layout.fillMaxWidth
-          import androidx.compose.foundation.layout.height
-          import androidx.compose.runtime.Composable
-          import androidx.compose.ui.Alignment
-          import androidx.compose.ui.Modifier
-          import androidx.compose.ui.graphics.Color
-          import androidx.compose.ui.text.style.TextAlign
-          import androidx.compose.ui.unit.dp
-          import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
-          import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
-          import androidx.wear.compose.material.Chip
-          import androidx.wear.compose.material.ChipDefaults
-          import androidx.wear.compose.material.ListHeader
-          import androidx.wear.compose.material.MaterialTheme
-          import androidx.wear.compose.material.Text
-          import java.util.Calendar
-
-          private fun nowMinutes(): Int {
-              val c = Calendar.getInstance()
-              return c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)
-          }
-
-          @Composable
-          fun PrayerVisualScreen(prefs: Prefs, lang: String, s: (String) -> String) {
-              val dayKey = DataSync.key()
-              val times = DataSync.prayers(prefs, dayKey)
-              val labels = L.prayerLabel[lang] ?: emptyList()
-
-              ScalingLazyColumn(
-                  Modifier.fillMaxWidth(), state = rememberScalingLazyListState(),
-                  horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                  item { ListHeader { Text(s("ui_prayer_visual"), textAlign = TextAlign.Center) } }
-
-                  if (times == null || times.size < 6) {
-                      item {
-                          Text(
-                              L.t(lang, if (prefs.city.isBlank()) "prayer_noloc" else "prayer_nodata", "a" to prefs.address()),
-                              textAlign = TextAlign.Center
-                          )
-                      }
-                  } else {
-                      val minutes = times.map { val p = it.split(":"); (p.getOrNull(0)?.toIntOrNull() ?: 0) * 60 + (p.getOrNull(1)?.toIntOrNull() ?: 0) }
-                      val now = nowMinutes()
-                      var nextIdx = minutes.indexOfFirst { it > now }
-                      if (nextIdx == -1) nextIdx = 0
-                      val prevIdx = if (nextIdx == 0) minutes.size - 1 else nextIdx - 1
-                      val prevMin = if (nextIdx == 0) minutes[prevIdx] - 24 * 60 else minutes[prevIdx]
-                      val span = (minutes[nextIdx] - prevMin).coerceAtLeast(1)
-                      val elapsed = (now - prevMin).coerceIn(0, span)
-                      val progress = elapsed.toFloat() / span
-
-                      item {
-                          Canvas(modifier = Modifier.fillMaxWidth().height(8.dp)) {
-                              drawRect(color = Color(0x33FFFFFF), size = size)
-                              drawRect(color = Color(0xFF2EE6D6), size = size.copy(width = size.width * progress))
-                          }
-                      }
-                      item {
-                          Text(
-                              "${s("ui_next")}: ${labels.getOrNull(nextIdx) ?: ""}",
-                              color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center
-                          )
-                      }
-                      for (i in times.indices) {
-                          val active = i == nextIdx
-                          item {
-                              Chip(
-                                  onClick = {},
-                                  label = { Text(labels.getOrNull(i) ?: "", maxLines = 1) },
-                                  secondaryLabel = { Text(times[i]) },
-                                  colors = if (active) ChipDefaults.primaryChipColors() else ChipDefaults.secondaryChipColors(),
-                                  modifier = Modifier.fillMaxWidth()
-                              )
-                          }
-                      }
-                  }
-              }
-          }
-
-          @Composable
-          fun HijriVisualScreen(prefs: Prefs, lang: String, s: (String) -> String) {
-              val todayKey = DataSync.key()
-              val hijriObj = prefs.obj("hijri")
-              val keys = hijriObj.keys().asSequence().toList().sorted()
-              val windowKeys = keys.filter { it >= DataSync.dayKeyPlus(-3) && it <= DataSync.dayKeyPlus(13) }
-
-              ScalingLazyColumn(
-                  Modifier.fillMaxWidth(), state = rememberScalingLazyListState(),
-                  horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                  item {
-                      ListHeader {
-                          val todayH = DataSync.hijri(prefs)
-                          val title = if (todayH != null) {
-                              val mn = L.hijriMonths[lang]?.getOrNull(todayH.second - 1) ?: ""
-                              "$mn ${todayH.third}"
-                          } else s("ui_hijri_visual")
-                          Text(title, textAlign = TextAlign.Center)
-                      }
-                  }
-
-                  if (windowKeys.isEmpty()) {
-                      item { Text(L.t(lang, "hijri_expired", "a" to prefs.address()), textAlign = TextAlign.Center) }
-                  } else {
-                      for (k in windowKeys) {
-                          val raw = hijriObj.optString(k)
-                          val parts = raw.split("|")
-                          val hd = parts.getOrNull(0)?.toIntOrNull()
-                          val hm = parts.getOrNull(1)?.toIntOrNull()
-                          val hy = parts.getOrNull(2) ?: ""
-                          if (hd == null || hm == null) continue
-                          val mn = L.hijriMonths[lang]?.getOrNull(hm - 1) ?: ""
-                          val isToday = k == todayKey
-                          item {
-                              Chip(
-                                  onClick = {},
-                                  label = { Text(if (isToday) "${s("ui_today")} • $k" else k, maxLines = 1) },
-                                  secondaryLabel = { Text("$hd $mn $hy") },
-                                  colors = if (isToday) ChipDefaults.primaryChipColors() else ChipDefaults.secondaryChipColors(),
-                                  modifier = Modifier.fillMaxWidth()
-                              )
-                          }
-                      }
-                  }
-              }
-          }
-          KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Prefs.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/Prefs.kt' <<'KUTBI_EOF'
-          package com.kutbi.watch
-
-          import android.content.Context
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import kotlin.reflect.KProperty
-
-          class Prefs(context: Context) {
-              private val sp = context.applicationContext.getSharedPreferences("kutbi_prefs", Context.MODE_PRIVATE)
-
-              private inner class S(val k: String, val d: String) {
-                  operator fun getValue(t: Any?, p: KProperty<*>): String = sp.getString(k, d) ?: d
-                  operator fun setValue(t: Any?, p: KProperty<*>, v: String) { sp.edit().putString(k, v).apply() }
-              }
-              private inner class B(val k: String, val d: Boolean) {
-                  operator fun getValue(t: Any?, p: KProperty<*>): Boolean = sp.getBoolean(k, d)
-                  operator fun setValue(t: Any?, p: KProperty<*>, v: Boolean) { sp.edit().putBoolean(k, v).apply() }
-              }
-              private inner class I(val k: String, val d: Int) {
-                  operator fun getValue(t: Any?, p: KProperty<*>): Int = sp.getInt(k, d)
-                  operator fun setValue(t: Any?, p: KProperty<*>, v: Int) { sp.edit().putInt(k, v).apply() }
-              }
-              private inner class F(val k: String, val d: Float) {
-                  operator fun getValue(t: Any?, p: KProperty<*>): Float = sp.getFloat(k, d)
-                  operator fun setValue(t: Any?, p: KProperty<*>, v: Float) { sp.edit().putFloat(k, v).apply() }
-              }
-              private inner class LG(val k: String, val d: Long) {
-                  operator fun getValue(t: Any?, p: KProperty<*>): Long = sp.getLong(k, d)
-                  operator fun setValue(t: Any?, p: KProperty<*>, v: Long) { sp.edit().putLong(k, v).apply() }
-              }
-
-              var lang by S("lang", "tr")
-              var addressTerm by S("address", "")
-              var country by S("country", "Türkiye")
-              var city by S("city", "")
-              var district by S("district", "")
-              var theme by I("theme", 0)
-              var menuStyle by I("menu_style", 0)
-              var voiceIdx by I("voice", 0)
-              var rate by F("rate", 1.0f)
-              var pitch by F("pitch", 1.0f)
-              var chargeAnnounce by B("charge_ann", true)
-              var askNoteName by B("ask_note_name", true)
-              var reminderSpeak by B("rem_speak", true)
-              var powerSave by B("psave", false)
-              var serviceOn by B("svc_on", false)
-              var hijriAdj by I("hijri_adj", 0)
-              var stepDay by S("step_day", "")
-              var stepBase by F("step_base", 0f)
-              var stepNow by F("step_now", -1f)
-              var lastSyncMs by LG("last_sync", 0L)
-              var wakeWords by S("wake_words", "kutbi|kutbu|kutup|kutubi|kotbi|kutpi|kutbe|kudbi|قطبي|كتبي|قتبي")
-              var wakeLevel by I("wake_level", 4)
-              var buttonToggle by B("btn_toggle", false)
-              var showPrayerVisual by B("show_prayer_visual", true)
-              var showHijriVisual by B("show_hijri_visual", true)
-              /** Konuşma motoru tercihi: "auto" (önce Samsung, yoksa sistem), "samsung", "google", "system". */
-              var ttsEngine by S("tts_engine", "auto")
-
-              fun address(): String = addressTerm.ifBlank { L.t(lang, "defAddress") }
-
-              fun arr(k: String): JSONArray = try { JSONArray(sp.getString(k, "[]")) } catch (e: Exception) { JSONArray() }
-              fun saveArr(k: String, a: JSONArray) { sp.edit().putString(k, a.toString()).apply() }
-              fun obj(k: String): JSONObject = try { JSONObject(sp.getString(k, "{}")) } catch (e: Exception) { JSONObject() }
-              fun saveObj(k: String, o: JSONObject) { sp.edit().putString(k, o.toString()).apply() }
-
-              fun phraseOverride(lang: String, id: String): String? = sp.getString("ph_${lang}_$id", null)
-              fun setPhraseOverride(lang: String, id: String, v: String?) {
-                  val e = sp.edit()
-                  if (v == null) e.remove("ph_${lang}_$id") else e.putString("ph_${lang}_$id", v)
-                  e.apply()
-              }
-              fun responseOverride(lang: String, key: String): String? = sp.getString("rs_${lang}_$key", null)
-              fun setResponseOverride(lang: String, key: String, v: String?) {
-                  val e = sp.edit()
-                  if (v == null) e.remove("rs_${lang}_$key") else e.putString("rs_${lang}_$key", v)
-                  e.apply()
-              }
-          }
-          KUTBI_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Speaker.kt')"
-          cat > 'app/src/main/java/com/kutbi/watch/Speaker.kt' <<'KUTBI_EOF'
-          package com.kutbi.watch
-
-          import android.content.Context
-          import android.content.Intent
-          import android.media.AudioAttributes
-          import android.media.AudioFocusRequest
-          import android.media.AudioManager
-          import android.media.ToneGenerator
-          import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
-          import android.speech.tts.TextToSpeech
-          import android.speech.tts.UtteranceProgressListener
-          import java.util.Locale
-
-          /**
-           * Konuşma motoru. Varsayılan olarak Samsung'un kendi TTS motorunu kullanmaya çalışır
-           * (cihazda yüklüyse); yoksa sistemin varsayılan motoruna düşer. Ayarlar'dan "auto" / "samsung" /
-           * "google" / "system" seçilebilir; hiçbir durumda internetten ses verisi indirilmez — sadece
-           * cihazda zaten kurulu olan motorlar arasında seçim yapılır.
-           *
-           * Ayrıca saatte ses çıkmaması genelde iki sebepten olur: (1) medya ses seviyesi 0'dır,
-           * (2) seçili dilde ses verisi yoktur ve motor sessiz kalır. Bu sınıf ikisini de otomatik
-           * düzeltir: sesi gerekirse yükseltir, dil verisi yoksa cihazda zaten yüklü olan başka bir
-           * dile geçer.
-           */
-          class Speaker(ctx: Context, private val prefs: Prefs) : TextToSpeech.OnInitListener {
-              companion object {
-                  @Volatile var engineInfo: String = ""
-                  @Volatile var availableEngines: List<String> = emptyList()
-              }
-
-              private val app = ctx.applicationContext
-              private val main = Handler(Looper.getMainLooper())
-              private val am = app.getSystemService(AudioManager::class.java)
-              private var tts: TextToSpeech? = createTts()
-              private var ready = false
-              private val callbacks = HashMap<String, (() -> Unit)?>()
-              private var counter = 0
-              private var queued: Pair<String, (() -> Unit)?>? = null
-              private var focus: AudioFocusRequest? = null
-              private val attrs = AudioAttributes.Builder()
-                  .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-              private val pitchMul = floatArrayOf(0.70f, 0.73f, 0.76f, 0.72f, 0.78f, 0.74f, 0.80f, 0.68f, 0.77f, 0.84f)
-              private val rateMul = floatArrayOf(0.95f, 1.00f, 0.97f, 1.02f, 0.93f, 1.00f, 0.96f, 0.98f, 1.03f, 1.00f)
-
-              /** Cihazda kurulu TTS motorlarını bulur ve prefs.ttsEngine tercihine göre birini seçer. */
-              private fun resolveEnginePackage(): String? {
-                  val pkgs = try {
-                      app.packageManager.queryIntentServices(Intent("android.intent.action.TTS_SERVICE"), 0)
-                          .map { it.serviceInfo.packageName }.distinct()
-                  } catch (e: Exception) { emptyList() }
-                  availableEngines = pkgs
-                  val samsung = pkgs.firstOrNull { it.contains("samsung", true) }
-                  val google = pkgs.firstOrNull { it.contains("google", true) }
-                  return when (prefs.ttsEngine) {
-                      "samsung" -> samsung
-                      "google" -> google
-                      "system" -> null
-                      else -> samsung
-                  }
-              }
-
-              private fun createTts(): TextToSpeech {
-                  val engine = resolveEnginePackage()
-                  return if (engine != null) TextToSpeech(app, this, engine) else TextToSpeech(app, this)
-              }
-
-              override fun onInit(status: Int) {
-                  ready = status == TextToSpeech.SUCCESS
-                  if (!ready) KutbiService.lastTts = "TTS: başlatılamadı ($status)"
-                  tts?.setAudioAttributes(attrs)
-                  tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                      override fun onStart(id: String?) {}
-                      override fun onDone(id: String?) { fire(id) }
-                      @Deprecated("Deprecated in Java")
-                      override fun onError(id: String?) { KutbiService.lastTts = "TTS: konuşma hatası"; fire(id) }
-                      override fun onError(id: String?, code: Int) { KutbiService.lastTts = "TTS: hata $code"; fire(id) }
-                  })
-                  updateEngineInfo()
-                  val q = queued
-                  queued = null
-                  if (q != null) { if (ready) speak(q.first, q.second) else main.post { q.second?.invoke() } }
-              }
-
-              private fun updateEngineInfo() {
-                  engineInfo = try {
-                      "Motor: ${tts?.defaultEngine ?: "?"} • Ses: ${tts?.voices?.size ?: 0} • Bulunan: ${availableEngines.size}"
-                  } catch (e: Exception) { engineInfo }
-              }
-
-              private fun fire(id: String?) {
-                  main.post {
-                      if (callbacks.isEmpty() || callbacks.size == 1) abandon()
-                      callbacks.remove(id)?.invoke()
-                  }
-              }
-
-              private fun abandon() { focus?.let { try { am.abandonAudioFocusRequest(it) } catch (e: Exception) { } }; focus = null }
-
-              private fun ensureAudible() {
-                  try {
-                      val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                      val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                      if (cur <= 0 && max > 0) am.setStreamVolume(AudioManager.STREAM_MUSIC, (max * 0.6f).toInt().coerceAtLeast(1), 0)
-                  } catch (e: Exception) { }
-              }
-
-              private fun apply() {
-                  val t = tts ?: return
-                  val lang = prefs.lang
-                  val wanted = when (lang) { "ar" -> Locale("ar"); "en" -> Locale.US; else -> Locale("tr", "TR") }
-                  var loc = wanted
-                  var r = try { t.setLanguage(wanted) } catch (e: Exception) { TextToSpeech.LANG_NOT_SUPPORTED }
-                  if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                      val fallbacks = listOf(Locale.getDefault(), Locale.US, Locale.UK, Locale.GERMANY, Locale.FRANCE)
-                      for (f in fallbacks) {
-                          val rr = try { t.setLanguage(f) } catch (e: Exception) { TextToSpeech.LANG_NOT_SUPPORTED }
-                          if (rr != TextToSpeech.LANG_MISSING_DATA && rr != TextToSpeech.LANG_NOT_SUPPORTED) { loc = f; r = rr; break }
-                      }
-                  }
-                  KutbiService.lastTts = when {
-                      r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED -> L.t(lang, "diag_tts_lang")
-                      loc.language != wanted.language -> "TTS: ${loc.displayLanguage} sesi kullanılıyor (istenen dil cihazda yok)"
-                      else -> ""
-                  }
-                  val voices = try {
-                      t.voices?.filter { it.locale.language == loc.language }?.sortedBy { it.name } ?: emptyList()
-                  } catch (e: Exception) { emptyList() }
-                  updateEngineInfo()
-                  val idx = prefs.voiceIdx.coerceIn(0, 9)
-                  val bad = listOf("female", "smtf", "-sf", "_sf", "-f0", "_f0")
-                  val male = voices.filter { v -> bad.none { v.name.lowercase().contains(it) } }
-                  val pool = if (male.isNotEmpty()) male else voices
-                  if (pool.isNotEmpty()) {
-                      try { t.setVoice(pool[9 % pool.size]) } catch (e: Exception) { }
-                  }
-                  t.setSpeechRate((prefs.rate * rateMul[idx]).coerceIn(0.4f, 2.5f))
-                  t.setPitch((prefs.pitch * pitchMul[idx]).coerceIn(0.5f, 2f))
-              }
-
-              fun speak(text: String, done: (() -> Unit)? = null) {
-                  val t = tts
-                  if (t == null) { main.post { done?.invoke() }; return }
-                  if (!ready) { queued = text to done; return }
-                  apply()
-                  ensureAudible()
-                  try {
-                      val f = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(attrs).build()
-                      am.requestAudioFocus(f); focus = f
-                  } catch (e: Exception) { }
-                  val id = "u${counter++}"
-                  callbacks[id] = done
-                  val p = Bundle().apply {
-                      putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f)
-                      putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-                  }
-                  if (t.speak(text, TextToSpeech.QUEUE_ADD, p, id) != TextToSpeech.SUCCESS) {
-                      KutbiService.lastTts = "TTS: konuşma başlatılamadı"
-                      callbacks.remove(id)
-                      main.post { done?.invoke() }
-                  }
-              }
-
-              /** TTS'ten bağımsız saf hoparlör testi: hoparlör mü yoksa TTS motoru mu sorunlu ayırt eder. */
-              fun testTone() {
-                  try {
-                      ensureAudible()
-                      val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 100)
-                      tg.startTone(ToneGenerator.TONE_CDMA_PIP, 500)
-                      main.postDelayed({ try { tg.release() } catch (e: Exception) { } }, 700)
-                  } catch (e: Exception) { }
-              }
-
-              /** Ses motorunu (seçili tercihe göre) sıfırdan başlatır. */
-              fun restart() {
-                  try { tts?.shutdown() } catch (e: Exception) { }
-                  ready = false
-                  tts = createTts()
-              }
-
-              fun stop() { tts?.stop() }
-              fun shutdown() { try { tts?.shutdown() } catch (e: Exception) { }; tts = null; abandon() }
-          }
-          KUTBI_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/MainActivity.kt')"
           cat > 'app/src/main/java/com/kutbi/watch/MainActivity.kt' <<'KUTBI_EOF'
           package com.kutbi.watch
@@ -1334,6 +1104,7 @@ jobs:
           import android.os.Looper
           import android.os.PowerManager
           import android.provider.Settings
+          import android.media.MediaPlayer
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.BackHandler
@@ -1341,22 +1112,32 @@ jobs:
           import androidx.activity.compose.setContent
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.width
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.padding
           import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.BasicTextField
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.focus.FocusRequester
           import androidx.compose.ui.focus.focusRequester
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.SolidColor
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.style.TextAlign
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
@@ -1367,15 +1148,19 @@ jobs:
           import androidx.wear.input.RemoteInputIntentHelper
           import kotlinx.coroutines.delay
           import org.json.JSONObject
+          import java.io.File
           import java.text.SimpleDateFormat
+          import java.util.Calendar
           import java.util.Date
           import java.util.Locale
 
+          /** Dinlemeyi aç/kapat (arayüzden ve "düğmeyle aç/kapat" modundan ortak kullanılır). */
           fun toggleServiceNow(ctx: Context, prefs: Prefs) {
               if (KutbiService.listening) {
                   ctx.startService(Intent(ctx, KutbiService::class.java).setAction(KutbiService.ACTION_STOP))
               } else {
                   ContextCompat.startForegroundService(ctx, Intent(ctx, KutbiService::class.java).setAction(KutbiService.ACTION_START))
+                  if (prefs.stealthOnStart) ctx.startActivity(Intent(ctx, StealthActivity::class.java))
               }
           }
 
@@ -1385,13 +1170,6 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   val route = intent?.getStringExtra("route")
-                  val prefs = Prefs(this)
-                  if (route == null && savedInstanceState == null && prefs.buttonToggle &&
-                      checkSelfPermission(Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                      toggleServiceNow(this, prefs)
-                      finish()
-                      return
-                  }
                   routeState.value = route ?: "home"
                   setContent { KutbiUi(routeState) }
               }
@@ -1422,7 +1200,7 @@ jobs:
               val ctx = LocalContext.current
               val prefs = remember { Prefs(ctx) }
               val mainH = remember { Handler(Looper.getMainLooper()) }
-              var rev by remember { mutableStateOf(0) }
+              var rev by remember { mutableStateOf(0) }          // ayar değişince arayüzü yeniler
               fun bump() { rev++ }
               var route by routeState
               var arg by remember { mutableStateOf("") }
@@ -1430,6 +1208,9 @@ jobs:
               var diag by remember { mutableStateOf("") }
               var said by remember { mutableStateOf("") }
               var syncInfo by remember { mutableStateOf("") }
+              var recording by remember { mutableStateOf(false) }
+              var player by remember { mutableStateOf<MediaPlayer?>(null) }
+              var playingName by remember { mutableStateOf("") }
               var pendingInput by remember { mutableStateOf<InputReq?>(null) }
 
               @Suppress("UNUSED_EXPRESSION") rev
@@ -1440,8 +1221,8 @@ jobs:
                   while (true) {
                       running = KutbiService.listening
                       said = KutbiService.lastSaid
-                      diag = KutbiService.diag(prefs.lang) + "\n" + L.t(prefs.lang, "ui_vol") + " %" + Ops.volumePct(ctx) +
-                          (if (Speaker.engineInfo.isNotBlank()) "\n" + Speaker.engineInfo else "")
+                      if (Recorder.recording != recording) { recording = Recorder.recording; rev++ }
+                      diag = KutbiService.diag(prefs.lang) + "\n" + L.t(prefs.lang, "ui_vol") + " %" + Ops.volumePct(ctx)
                       delay(800)
                   }
               }
@@ -1450,6 +1231,7 @@ jobs:
               DisposableEffect(Unit) { onDispose { speaker.shutdown() } }
               val local = remember { LocalHost(ctx, prefs, speaker) }
 
+              // ---- izin ve metin giriş yardımcıları ----
               val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { bump() }
               var textCb by remember { mutableStateOf<((String) -> Unit)?>(null) }
               val textLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -1457,6 +1239,7 @@ jobs:
                   if (!t.isNullOrBlank()) textCb?.invoke(t.trim())
                   bump()
               }
+              /** Saatin kendi giriş ekranı (ses/klavye). Yoksa false döner. */
               fun tryRemote(label: String, cb: (String) -> Unit): Boolean = try {
                   textCb = cb
                   val ri = RemoteInput.Builder("t").setLabel(label).build()
@@ -1465,9 +1248,11 @@ jobs:
                   textLauncher.launch(i)
                   true
               } catch (e: Exception) { false }
+              /** Yeni metin: saatte ses/klavye ekranı, yoksa uygulamanın kendi yazı ekranı. */
               fun ask(label: String, cb: (String) -> Unit) {
                   if (!tryRemote(label, cb)) pendingInput = InputReq(label, "", null, cb)
               }
+              /** Var olan metni düzenle: mevcut yazı hazır gelir, silmeden değiştirirsin. */
               fun askEdit(label: String, initial: String, onDelete: (() -> Unit)? = null, cb: (String) -> Unit) {
                   pendingInput = InputReq(label, initial, onDelete, cb)
               }
@@ -1484,6 +1269,7 @@ jobs:
                   } catch (e: Exception) { }
               }
 
+              /** Veri güncelleme: internet yoksa söyler, bitince sonucu yazı + ses + titreşimle bildirir. */
               fun doSync() {
                   if (!Ops.online(ctx)) {
                       val m = s("sync_nonet"); syncInfo = m
@@ -1510,6 +1296,39 @@ jobs:
                   mainH.postDelayed({ said = KutbiService.lastSaid; bump() }, 300)
               }
 
+              fun engineLabel(): String {
+                  if (prefs.ttsEngine.isEmpty()) return s("ui_engine_auto")
+                  return Ops.ttsEngines(ctx).firstOrNull { it.first == prefs.ttsEngine }?.second ?: prefs.ttsEngine
+              }
+              fun cycleEngine() {
+                  val opts = listOf("") + Ops.ttsEngines(ctx).map { it.first }
+                  val i = opts.indexOf(prefs.ttsEngine)
+                  prefs.ttsEngine = opts[(i + 1) % opts.size]
+                  bump()
+                  speaker.speak(s("ui_voice_sample"))
+              }
+              fun toggleRec() {
+                  if (!micOk()) requestPerms()
+                  else ContextCompat.startForegroundService(ctx, Intent(ctx, KutbiService::class.java).setAction(KutbiService.ACTION_TOGGLE_REC))
+              }
+              fun stopPlay() {
+                  try { player?.stop() } catch (e: Exception) { }
+                  try { player?.release() } catch (e: Exception) { }
+                  player = null; playingName = ""
+              }
+              fun playFile(f: File) {
+                  stopPlay()
+                  try {
+                      val mp = MediaPlayer()
+                      mp.setDataSource(f.absolutePath)
+                      mp.setOnCompletionListener { stopPlay() }
+                      mp.prepare(); mp.start()
+                      player = mp; playingName = f.name
+                  } catch (e: Exception) { Toast.makeText(ctx, "?", Toast.LENGTH_SHORT).show() }
+              }
+              DisposableEffect(Unit) { onDispose { stopPlay() } }
+
+              // ---- ortak bileşenler ----
               @Composable
               fun Item(label: String, second: String? = null, lines: Int = 3, onClick: () -> Unit) {
                   if (second != null) {
@@ -1522,13 +1341,51 @@ jobs:
               }
 
               @Composable
-              fun SectionHeader(label: String) {
-                  Text(label, color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center)
+              fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
+                  val c = MaterialTheme.colors
+                  Chip(onClick = { onChange(!value) }, colors = ChipDefaults.secondaryChipColors(), modifier = Modifier.fillMaxWidth(),
+                      label = {
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                              Text(label, maxLines = 2, modifier = Modifier.weight(1f))
+                              Spacer(Modifier.width(6.dp))
+                              Box(Modifier.background(if (value) c.primary else c.onSurface.copy(alpha = 0.18f), RoundedCornerShape(50))
+                                  .padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                  Text(if (value) s("ui_on") else s("ui_off"), fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                      color = if (value) c.onPrimary else c.onSurface)
+                              }
+                          }
+                      })
               }
 
               @Composable
-              fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
-                  Item(label, if (value) s("ui_on") else s("ui_off")) { onChange(!value) }
+              fun Section(t: String) {
+                  Text(t, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, color = MaterialTheme.colors.primary,
+                      textAlign = TextAlign.Center, modifier = Modifier.padding(top = 10.dp, bottom = 2.dp))
+              }
+
+              @Composable
+              fun Tile(icon: String, label: String, modifier: Modifier, onClick: () -> Unit) {
+                  Box(modifier.height(62.dp).clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colors.surface).clickable(onClick = onClick),
+                      contentAlignment = Alignment.Center) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                          Text(icon, fontSize = 20.sp)
+                          Text(label, fontSize = 10.sp, maxLines = 2, textAlign = TextAlign.Center, color = MaterialTheme.colors.onSurface,
+                              modifier = Modifier.padding(horizontal = 4.dp))
+                      }
+                  }
+              }
+
+              @Composable
+              fun Hero(top: String, big: String, small: String?) {
+                  val c = MaterialTheme.colors
+                  Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(c.surface).padding(vertical = 10.dp, horizontal = 8.dp),
+                      contentAlignment = Alignment.Center) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                          Text(top, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, color = c.secondary)
+                          Text(big, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = c.primary, textAlign = TextAlign.Center)
+                          if (small != null) Text(small, fontSize = 12.sp, color = c.onSurface, textAlign = TextAlign.Center)
+                      }
+                  }
               }
 
               @Composable
@@ -1541,20 +1398,27 @@ jobs:
               }
 
               @Composable
+              fun DayCell(d: Int, g: Int, today: Boolean) {
+                  val bg = if (today) MaterialTheme.colors.primary else MaterialTheme.colors.surface
+                  val fg = if (today) MaterialTheme.colors.onPrimary else MaterialTheme.colors.onSurface
+                  Box(Modifier.size(34.dp).background(bg, CircleShape), contentAlignment = Alignment.Center) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                          Text(d.toString(), fontSize = 13.sp, fontWeight = FontWeight.Bold, color = fg)
+                          Text(g.toString(), fontSize = 8.sp, color = fg)
+                      }
+                  }
+              }
+
+              @Composable
               fun Screen(title: String, content: androidx.wear.compose.foundation.lazy.ScalingLazyListScope.() -> Unit) {
                   ScalingLazyColumn(Modifier.fillMaxSize(), state = rememberScalingLazyListState(),
                       horizontalAlignment = Alignment.CenterHorizontally) {
-                      item { ListHeader { Text(title, textAlign = TextAlign.Center) } }
+                      item { ListHeader { Text(title, textAlign = TextAlign.Center, fontWeight = FontWeight.Bold, color = MaterialTheme.colors.primary) } }
                       content()
                   }
               }
 
-              fun parentOf(r: String): String? = when (r) {
-                  "home" -> null
-                  "cmd", "custom" -> "cmds"
-                  "note" -> "notes"
-                  else -> "home"
-              }
+              fun parentOf(r: String): String? = when (r) { "home" -> null; "cmd", "custom" -> "cmds"; "note" -> "notes"; "rec" -> "recs"; else -> "home" }
               BackHandler(enabled = route != "home" || pendingInput != null) {
                   if (pendingInput != null) pendingInput = null else parentOf(route)?.let { route = it }
               }
@@ -1590,19 +1454,56 @@ jobs:
                           if (pi != null) {
                               InputScreen(pi)
                           } else when (route) {
-                              "home" -> Screen("Kutbi") {
-                                  item { Item(if (running) s("ui_status_on") else s("ui_status_off")) { toggleService() } }
-                                  item { Item(s("ui_diag"), diag, 7) { route = "diag" } }
-                                  item { Item(s("ui_try")) { route = "try" } }
-                                  item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
-                                  if (prefs.showPrayerVisual) item { Item(s("ui_prayer_visual")) { route = "prayer_visual" } }
-                                  if (prefs.showHijriVisual) item { Item(s("ui_hijri_visual")) { route = "hijri_visual" } }
-                                  item { Item(s("ui_commands")) { route = "cmds" } }
-                                  item { Item(s("ui_items")) { route = "items" } }
-                                  item { Item(s("ui_notes")) { route = "notes" } }
-                                  item { Item(s("ui_settings")) { route = "settings" } }
-                                  item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
-                                  item { Item(s("ui_perms")) { route = "perms" } }
+                              // ================= ANA MENÜ =================
+                              "home" -> {
+                                  val tiles = buildList {
+                                      if (prefs.featureOn("prayer")) add(Triple("🕌", s("ui_prayers"), "prayers"))
+                                      if (prefs.featureOn("hijri")) add(Triple("📅", s("ui_hijri"), "hijri"))
+                                      if (prefs.featureOn("rec")) add(Triple("🎙", s("ui_recs"), "recs"))
+                                      if (prefs.featureOn("notes")) add(Triple("📝", s("ui_notes"), "notes"))
+                                      if (prefs.featureOn("alarm") || prefs.featureOn("remind")) add(Triple("⏰", s("ui_items"), "items"))
+                                      add(Triple("💬", s("ui_try"), "try"))
+                                  }
+                                  Screen("Kutbi") {
+                                      item {
+                                          val c = MaterialTheme.colors
+                                          Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                                              .background(if (running) c.primary else c.surface).clickable { toggleService() }
+                                              .padding(vertical = 12.dp, horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                                              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                  Text(if (running) "●" else "○", fontSize = 16.sp, color = if (running) c.onPrimary else c.secondary)
+                                                  Text(if (running) s("ui_status_on") else s("ui_status_off"), fontWeight = FontWeight.Bold,
+                                                      textAlign = TextAlign.Center, color = if (running) c.onPrimary else c.onSurface)
+                                              }
+                                          }
+                                      }
+                                      item { Spacer(Modifier.height(4.dp)) }
+                                      for (row in tiles.chunked(2)) {
+                                          item {
+                                              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                  for (t in row) Tile(t.first, t.second, Modifier.weight(1f)) { route = t.third }
+                                                  if (row.size == 1) Box(Modifier.weight(1f))
+                                              }
+                                          }
+                                      }
+                                      item { Section(s("ui_sec_control")) }
+                                      item { Item(s("ui_commands")) { route = "cmds" } }
+                                      item { Item(s("ui_features")) { route = "features" } }
+                                      item { Item(s("ui_settings")) { route = "settings" } }
+                                      item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
+                                      item { Item(s("ui_voices")) { route = "voices" } }
+                                      item { Section(s("ui_sec_adv")) }
+                                      item { Item(s("ui_diag"), diag, 7) { route = "diag" } }
+                                      item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
+                                      item { Item(s("ui_stealth_open")) { ctx.startActivity(Intent(ctx, StealthActivity::class.java)) } }
+                                      item { Item(s("ui_perms")) { route = "perms" } }
+                                  }
+                              }
+
+                              "features" -> Screen(s("ui_features")) {
+                                  item { Text(s("ui_feat_hint"), fontSize = 11.sp, color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
+                                  for ((k, _) in Features.groups) item { Toggle(s("f_$k"), prefs.featureOn(k)) { prefs.setFeature(k, it); bump() } }
+                                  item { Item(s("ui_all_on")) { prefs.offFeatures = ""; bump() } }
                               }
 
                               "diag" -> Screen(s("ui_diag")) {
@@ -1616,15 +1517,128 @@ jobs:
                                   item { Text(if (said.isBlank()) "—" else "→ $said", textAlign = TextAlign.Center) }
                               }
 
+                              "voices" -> Screen(s("ui_voices")) {
+                                  item { Text(s("ui_voice_help"), color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
+                                  for (code in listOf("tr", "ar", "en")) {
+                                      val ok = speaker.langOk(code)
+                                      val st = if (ok == null) "…" else if (ok) "✓ " + s("ui_lang_ok") else "✗ " + s("ui_lang_no")
+                                      item { Item(L.langNames[code] ?: code, st) { bump() } }
+                                  }
+                                  item { Item(s("ui_engine"), engineLabel()) { cycleEngine() } }
+                                  item { Item(s("ui_voice_store")) { Ops.openTtsStore(ctx) } }
+                                  item { Item(s("ui_voice_install")) { Ops.installTtsData(ctx) } }
+                                  item { Item(s("ui_voice_settings")) { Ops.openTtsSettings(ctx) } }
+                                  item { Item(s("ui_voice_test")) { speaker.speak(s("ui_voice_sample")) } }
+                                  item { Item("⟳") { bump() } }
+                              }
+
+                              // ================= NAMAZ VAKİTLERİ =================
+                              "prayers" -> {
+                                  var tick by remember { mutableStateOf(0) }
+                                  LaunchedEffect(Unit) { while (true) { delay(20000); tick++ } }
+                                  @Suppress("UNUSED_EXPRESSION") tick
+                                  val times = DataSync.prayers(prefs, DataSync.dayKeyPlus(0))
+                                  val names = L.prayerLabel[lang] ?: L.prayerLabel["tr"]!!
+                                  val cal = Calendar.getInstance()
+                                  val nowM = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                                  val mins = times?.map { val x = it.split(":"); x[0].toInt() * 60 + x[1].toInt() }
+                                  val next = mins?.indexOfFirst { it > nowM } ?: -1
+                                  var leftMin = -1
+                                  var nextName = ""
+                                  if (mins != null) {
+                                      if (next >= 0) { leftMin = mins[next] - nowM; nextName = names[next] }
+                                      else {
+                                          val tf = DataSync.prayers(prefs, DataSync.dayKeyPlus(1))
+                                          if (tf != null) {
+                                              val x = tf[0].split(":")
+                                              leftMin = 24 * 60 - nowM + x[0].toInt() * 60 + x[1].toInt(); nextName = names[0]
+                                          }
+                                      }
+                                  }
+                                  Screen(s("ui_prayers")) {
+                                      if (times == null) {
+                                          item { Text(if (prefs.city.isBlank()) L.t(lang, "prayer_noloc", "a" to prefs.address()) else L.t(lang, "prayer_nodata", "a" to prefs.address()),
+                                              textAlign = TextAlign.Center) }
+                                          item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
+                                      } else {
+                                          if (leftMin >= 0) item { Hero(s("ui_next"), nextName, Util.fmtDur(lang, leftMin * 60, withSec = false)) }
+                                          item { Text(listOf(prefs.district, prefs.city).filter { it.isNotBlank() }.joinToString(" / "),
+                                              color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
+                                          for (i in 0 until minOf(6, times.size, names.size)) {
+                                              val hot = (i == next) || (next < 0 && i == 0)
+                                              item {
+                                                  Chip(onClick = { }, colors = if (hot) ChipDefaults.primaryChipColors() else ChipDefaults.secondaryChipColors(),
+                                                      modifier = Modifier.fillMaxWidth(),
+                                                      label = { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                          Text(names[i]); Text(times[i], fontWeight = FontWeight.Bold) } })
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+
+                              // ================= HİCRİ TAKVİM =================
+                              "hijri" -> {
+                                  val h = DataSync.hijri(prefs)
+                                  Screen(s("ui_hijri")) {
+                                      if (h == null) {
+                                          item { Text(L.t(lang, "hijri_expired", "a" to prefs.address()), textAlign = TextAlign.Center) }
+                                          item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
+                                      } else {
+                                          val mn = L.hijriMonths[lang]?.getOrNull(h.second - 1) ?: ""
+                                          val loc = when (lang) { "ar" -> Locale("ar"); "en" -> Locale.US; else -> Locale("tr", "TR") }
+                                          item { Text("${h.first} $mn ${h.third}", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                                              color = MaterialTheme.colors.primary, textAlign = TextAlign.Center) }
+                                          item { Text(SimpleDateFormat("d MMMM yyyy EEEE", loc).format(Date()),
+                                              color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
+                                          val o = prefs.obj("hijri")
+                                          val todayKey = DataSync.dayKeyPlus(prefs.hijriAdj)
+                                          val days = o.keys().asSequence().sorted().mapNotNull { key ->
+                                              val x = o.optString(key).split("|")
+                                              if (x.size == 3 && x[1].toIntOrNull() == h.second && x[2].toIntOrNull() == h.third)
+                                                  Triple(key, x[0].toInt(), key.substring(8, 10).toInt()) else null
+                                          }.toList()
+                                          for (row in days.chunked(5)) {
+                                              item {
+                                                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)) {
+                                                      for (c in row) DayCell(c.second, c.third, c.first == todayKey)
+                                                  }
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+
+                              // ================= SES KAYITLARI =================
+                              "recs" -> {
+                                  val files = Recorder.list(ctx)
+                                  Screen(s("ui_recs")) {
+                                      item { Item(if (recording) s("ui_rec_stop") else s("ui_rec_start"), if (recording) s("ui_rec_active") else null) { toggleRec() } }
+                                      if (files.isEmpty()) item { Text(s("ui_none")) }
+                                      for (f in files) {
+                                          val label = SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault()).format(Date(f.lastModified()))
+                                          item { Item(label, (f.length() / 1024).toString() + " KB") { arg = f.name; route = "rec" } }
+                                      }
+                                  }
+                              }
+                              "rec" -> {
+                                  val f = File(Recorder.dir(ctx), arg)
+                                  val label = SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault()).format(Date(f.lastModified()))
+                                  Screen(label) {
+                                      item { Item(if (playingName == arg) s("ui_stop") else s("ui_play")) {
+                                          if (playingName == arg) stopPlay() else playFile(f)
+                                      } }
+                                      item { Item(s("ui_delete")) { stopPlay(); f.delete(); route = "recs" } }
+                                  }
+                              }
+
                               "lang" -> Screen(s("ui_lang")) {
                                   for (code in listOf("tr", "ar", "en")) {
                                       item { Item(L.langNames[code] ?: code, if (code == lang) "✓" else null) { prefs.lang = code; bump() } }
                                   }
                               }
 
-                              "prayer_visual" -> PrayerVisualScreen(prefs, lang) { k -> s(k) }
-                              "hijri_visual" -> HijriVisualScreen(prefs, lang) { k -> s(k) }
-
+                              // ================= KOMUTLAR =================
                               "cmds" -> Screen(s("ui_commands")) {
                                   item { Item(s("ui_add_custom")) {
                                       ask(s("ui_type_cmd")) { c -> ask(s("ui_type_reply")) { r ->
@@ -1632,12 +1646,12 @@ jobs:
                                       } }
                                   } }
                                   val custom = prefs.arr("custom")
-                                  if (custom.length() > 0) item { SectionHeader(s("ui_custom")) }
+                                  if (custom.length() > 0) item { Text(s("ui_custom"), color = MaterialTheme.colors.secondary) }
                                   for (i in 0 until custom.length()) {
                                       val o = custom.getJSONObject(i)
                                       item { Item(o.optString("c"), o.optString("r")) { arg = i.toString(); route = "custom" } }
                                   }
-                                  item { SectionHeader(s("ui_builtin")) }
+                                  item { Text(s("ui_builtin"), color = MaterialTheme.colors.secondary) }
                                   for (d in Intents.all) {
                                       val ph = Intents.phrases(prefs, lang, d).firstOrNull() ?: "—"
                                       item { Item(ph.replace("+", " … "), d.id) { arg = d.id; route = "cmd" } }
@@ -1685,39 +1699,25 @@ jobs:
                                   }
                               }
 
+                              // ================= AYARLAR =================
                               "settings" -> Screen(s("ui_settings")) {
-                                  item { SectionHeader(s("ui_sec_general")) }
+                                  item { Section(s("ui_sec_general")) }
                                   item { Item(s("ui_address"), prefs.address()) { askEdit(s("ui_address"), prefs.address()) { prefs.addressTerm = it } } }
                                   item { Item(s("ui_lang"), L.langNames[lang]) { route = "lang" } }
+                                  item { Item(s("ui_theme"), L.themeNames[lang]?.get(prefs.theme)) { prefs.theme = (prefs.theme + 1) % 5; bump() } }
+                                  item { Item(s("ui_features")) { route = "features" } }
+                                  item { Section(s("ui_sec_listen")) }
                                   item { Item(s("ui_wake"), prefs.wakeWords, 4) { askEdit(s("ui_wake"), prefs.wakeWords) { prefs.wakeWords = it } } }
                                   item { Stepper(s("ui_tol"), prefs.wakeLevel.toString() + " / 5",
                                       { prefs.wakeLevel = (prefs.wakeLevel - 1).coerceAtLeast(1); bump() },
                                       { prefs.wakeLevel = (prefs.wakeLevel + 1).coerceAtMost(5); bump() }) }
                                   item { Text(s("tol_${prefs.wakeLevel}"), color = MaterialTheme.colors.secondary, textAlign = TextAlign.Center) }
-                                  item { Toggle(s("ui_btn_toggle"), prefs.buttonToggle) { prefs.buttonToggle = it; bump() } }
+                                  item { Toggle(s("ui_stealth"), prefs.stealthOnStart) { prefs.stealthOnStart = it; bump() } }
                                   item { Toggle(s("ui_power"), prefs.powerSave) { prefs.powerSave = it; bump() } }
-                                  item { Toggle(s("ui_show_prayer_visual"), prefs.showPrayerVisual) { prefs.showPrayerVisual = it; bump() } }
-                                  item { Toggle(s("ui_show_hijri_visual"), prefs.showHijriVisual) { prefs.showHijriVisual = it; bump() } }
-
-                                  item { SectionHeader(s("ui_sec_sound")) }
-                                  item {
-                                      val idxE = L.engineOrder.indexOf(prefs.ttsEngine).let { if (it < 0) 0 else it }
-                                      val label = L.engineNames[lang]?.getOrNull(idxE) ?: prefs.ttsEngine
-                                      Item(s("ui_tts_engine"), label) {
-                                          prefs.ttsEngine = L.engineOrder[(idxE + 1) % L.engineOrder.size]
-                                          speaker.restart()
-                                          mainH.postDelayed({ speaker.speak(s("ui_voice_sample")); bump() }, 500)
-                                          bump()
-                                      }
-                                  }
+                                  item { Section(s("ui_sec_voice")) }
+                                  item { Item(s("ui_engine"), engineLabel()) { cycleEngine() } }
                                   item { Item(s("ui_voice"), "${prefs.voiceIdx + 1} / 10") { prefs.voiceIdx = (prefs.voiceIdx + 1) % 10; bump(); speaker.speak(s("ui_voice_sample")) } }
                                   item { Item(s("ui_voice_test")) { speaker.speak(s("ui_voice_sample")) } }
-                                  item { Item(s("ui_tone_test")) { speaker.testTone() } }
-                                  item { Item(s("ui_tts_restart")) {
-                                      speaker.restart()
-                                      mainH.postDelayed({ speaker.speak(s("ui_voice_sample")); bump() }, 500)
-                                  } }
-                                  item { Item(s("ui_tts_settings")) { openSettings("com.android.settings.TTS_SETTINGS", pkg = false) } }
                                   item { Stepper(s("ui_rate"), String.format(Locale.US, "%.1fx", prefs.rate),
                                       { prefs.rate = (prefs.rate - 0.1f).coerceAtLeast(0.5f); bump() },
                                       { prefs.rate = (prefs.rate + 0.1f).coerceAtMost(2.0f); bump() }) }
@@ -1731,11 +1731,7 @@ jobs:
                                       askEdit(s("ui_charge_hint"), L.raw(lang, "charge_off")) { prefs.setResponseOverride(lang, "charge_off", it) } } }
                                   item { Toggle(s("ui_ask_note_name"), prefs.askNoteName) { prefs.askNoteName = it; bump() } }
                                   item { Toggle(s("ui_rem_speak"), prefs.reminderSpeak) { prefs.reminderSpeak = it; bump() } }
-
-                                  item { SectionHeader(s("ui_sec_display")) }
-                                  item { Item(s("ui_theme"), L.themeNames[lang]?.get(prefs.theme)) { prefs.theme = (prefs.theme + 1) % 5; bump() } }
-
-                                  item { SectionHeader(s("ui_location")) }
+                                  item { Section(s("ui_sec_loc")) }
                                   item { Stepper(s("ui_hijri_adj"), (if (prefs.hijriAdj > 0) "+" else "") + prefs.hijriAdj,
                                       { prefs.hijriAdj = (prefs.hijriAdj - 1).coerceAtLeast(-2); bump() },
                                       { prefs.hijriAdj = (prefs.hijriAdj + 1).coerceAtMost(2); bump() }) }
@@ -1748,6 +1744,7 @@ jobs:
                                   item { Item(s("ui_sync"), syncInfo.ifBlank { null }) { doSync() } }
                               }
 
+                              // ================= NOTLAR =================
                               "notes" -> {
                                   val notes = prefs.arr("notes")
                                   Screen(s("ui_notes")) {
@@ -1774,6 +1771,7 @@ jobs:
                                   }
                               }
 
+                              // ================= ALARM / HATIRLATICI =================
                               "items" -> {
                                   val l = Sched.items(prefs).sortedBy { it.optLong("epoch") }
                                   Screen(s("ui_items")) {
@@ -1787,6 +1785,7 @@ jobs:
                                   }
                               }
 
+                              // ================= İZİNLER =================
                               "perms" -> {
                                   val pm = ctx.getSystemService(PowerManager::class.java)
                                   fun st(b: Boolean) = if (b) s("ui_granted") else s("ui_not_granted")
@@ -1841,6 +1840,7 @@ jobs:
           import android.view.View
           import android.view.WindowManager
 
+          /** Cihaz işlemleri: parlaklık, ses, fener, müzik tuşları, uygulama açma, sensörler, titreşim. */
           object Ops {
               private val main = Handler(Looper.getMainLooper())
 
@@ -1858,11 +1858,39 @@ jobs:
                   return c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
               }
 
+              // ---- ses paketi (TTS) yardımcıları ----
+              /** Yüklü konuşma motorları: (paket adı, görünen ad) */
+              fun ttsEngines(ctx: Context): List<Pair<String, String>> = try {
+                  val pm = ctx.packageManager
+                  pm.queryIntentServices(Intent("android.intent.action.TTS_SERVICE"), 0)
+                      .map { it.serviceInfo.packageName to it.loadLabel(pm).toString() }
+                      .distinctBy { it.first }
+              } catch (e: Exception) { emptyList() }
+
+              private fun launch(ctx: Context, i: Intent): Boolean =
+                  try { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true } catch (e: Exception) { false }
+
+              /** Ses motorunun kendi "ses verisi indir" ekranı; olmazsa TTS ayarları, o da olmazsa genel ayarlar. */
+              fun installTtsData(ctx: Context): Boolean =
+                  launch(ctx, Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)) ||
+                      openTtsSettings(ctx)
+
+              fun openTtsSettings(ctx: Context): Boolean =
+                  launch(ctx, Intent("com.android.settings.TTS_SETTINGS")) ||
+                      launch(ctx, Intent(android.provider.Settings.ACTION_SETTINGS))
+
+              /** Google Metin okuma (Speech Services) uygulamasının mağaza sayfası. */
+              fun openTtsStore(ctx: Context): Boolean =
+                  launch(ctx, Intent(Intent.ACTION_VIEW, android.net.Uri.parse("market://details?id=com.google.android.tts"))) ||
+                      launch(ctx, Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.tts")))
+
+              // ---- titreşim ----
               fun vibrator(ctx: Context): Vibrator = ctx.getSystemService(Vibrator::class.java)
               fun vibrate(ctx: Context, pattern: LongArray) {
                   try { vibrator(ctx).vibrate(VibrationEffect.createWaveform(pattern, -1)) } catch (e: Exception) { }
               }
 
+              // ---- parlaklık ----
               fun canWriteSettings(ctx: Context) = Settings.System.canWrite(ctx)
               fun brightnessPct(ctx: Context): Int = try {
                   Settings.System.getInt(ctx.contentResolver, Settings.System.SCREEN_BRIGHTNESS) * 100 / 255
@@ -1878,6 +1906,7 @@ jobs:
                   } catch (e: Exception) { false }
               }
 
+              // ---- ses ----
               fun volumePct(ctx: Context): Int {
                   val am = ctx.getSystemService(AudioManager::class.java)
                   return am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -1889,12 +1918,14 @@ jobs:
                   am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct.coerceIn(0, 100) * max + 50) / 100, 0)
               }
 
+              // ---- müzik ----
               fun mediaKey(ctx: Context, code: Int) {
                   val am = ctx.getSystemService(AudioManager::class.java)
                   am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
                   am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
               }
 
+              // ---- uygulama açma (etikete göre) ----
               fun openApp(ctx: Context, keys: List<String>): Boolean {
                   val pm = ctx.packageManager
                   val q = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
@@ -1915,6 +1946,7 @@ jobs:
               val NOTE_APPS = listOf("notlar", "notes", "not defteri", "memo")
               val EXERCISE_APPS = listOf("egzersiz", "exercise", "workout", "samsung health", "health")
 
+              // ---- el feneri (tam parlaklık beyaz ekran) ----
               object Flash {
                   private val main = Handler(Looper.getMainLooper())
                   private var view: View? = null
@@ -1931,7 +1963,7 @@ jobs:
                               val wm = app.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                               val v = View(app).apply {
                                   setBackgroundColor(Color.WHITE)
-                                  setOnClickListener { off(app) }
+                                  setOnClickListener { off(app) }   // ekrana dokununca kapanır
                               }
                               val lp = WindowManager.LayoutParams(
                                   WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
@@ -1961,6 +1993,7 @@ jobs:
                   }
               }
 
+              // ---- kalp atışı (tek ölçüm) ----
               fun heartOnce(ctx: Context, cb: (Int?) -> Unit) {
                   val sm = ctx.getSystemService(SensorManager::class.java)
                   val s = sm.getDefaultSensor(Sensor.TYPE_HEART_RATE)
@@ -1978,6 +2011,123 @@ jobs:
                   sm.registerListener(l, s, SensorManager.SENSOR_DELAY_NORMAL)
                   main.postDelayed({ if (!done) { done = true; sm.unregisterListener(l); cb(null) } }, 25000)
               }
+          }
+          KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Prefs.kt')"
+          cat > 'app/src/main/java/com/kutbi/watch/Prefs.kt' <<'KUTBI_EOF'
+          package com.kutbi.watch
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import kotlin.reflect.KProperty
+
+          /** Tüm ayarlar ve küçük veri depoları (SharedPreferences + JSON). */
+          class Prefs(context: Context) {
+              private val sp = context.applicationContext.getSharedPreferences("kutbi_prefs", Context.MODE_PRIVATE)
+
+              private inner class S(val k: String, val d: String) {
+                  operator fun getValue(t: Any?, p: KProperty<*>): String = sp.getString(k, d) ?: d
+                  operator fun setValue(t: Any?, p: KProperty<*>, v: String) { sp.edit().putString(k, v).apply() }
+              }
+              private inner class B(val k: String, val d: Boolean) {
+                  operator fun getValue(t: Any?, p: KProperty<*>): Boolean = sp.getBoolean(k, d)
+                  operator fun setValue(t: Any?, p: KProperty<*>, v: Boolean) { sp.edit().putBoolean(k, v).apply() }
+              }
+              private inner class I(val k: String, val d: Int) {
+                  operator fun getValue(t: Any?, p: KProperty<*>): Int = sp.getInt(k, d)
+                  operator fun setValue(t: Any?, p: KProperty<*>, v: Int) { sp.edit().putInt(k, v).apply() }
+              }
+              private inner class F(val k: String, val d: Float) {
+                  operator fun getValue(t: Any?, p: KProperty<*>): Float = sp.getFloat(k, d)
+                  operator fun setValue(t: Any?, p: KProperty<*>, v: Float) { sp.edit().putFloat(k, v).apply() }
+              }
+              private inner class LG(val k: String, val d: Long) {
+                  operator fun getValue(t: Any?, p: KProperty<*>): Long = sp.getLong(k, d)
+                  operator fun setValue(t: Any?, p: KProperty<*>, v: Long) { sp.edit().putLong(k, v).apply() }
+              }
+
+              var lang by S("lang", "tr")
+              var addressTerm by S("address", "")
+              var country by S("country", "Türkiye")
+              var city by S("city", "")
+              var district by S("district", "")
+              var theme by I("theme", 0)
+              var menuStyle by I("menu_style", 0)
+              var voiceIdx by I("voice", 0)
+              var rate by F("rate", 1.0f)
+              var pitch by F("pitch", 1.0f)
+              var chargeAnnounce by B("charge_ann", true)
+              var askNoteName by B("ask_note_name", true)
+              var reminderSpeak by B("rem_speak", true)
+              var stealthOnStart by B("stealth", true)
+              var powerSave by B("psave", false)
+              var serviceOn by B("svc_on", false)
+              var hijriAdj by I("hijri_adj", 0)
+              var stepDay by S("step_day", "")
+              var stepBase by F("step_base", 0f)
+              var stepNow by F("step_now", -1f)
+              var lastSyncMs by LG("last_sync", 0L)
+              var wakeWords by S("wake_words", "kutbi|kutbu|kutup|kutubi|kotbi|kutpi|kutbe|kudbi|قطبي|كتبي|قتبي")
+              var wakeLevel by I("wake_level", 4)
+              var offFeatures by S("off_features", "")
+              var ttsEngine by S("tts_engine", "")
+
+              fun featureOn(k: String): Boolean = k !in offFeatures.split(',')
+              fun setFeature(k: String, on: Boolean) {
+                  val s = offFeatures.split(',').filter { it.isNotBlank() && it != k }.toMutableList()
+                  if (!on) s.add(k)
+                  offFeatures = s.joinToString(",")
+              }
+
+              fun address(): String = addressTerm.ifBlank { L.t(lang, "defAddress") }
+
+              // --- JSON depoları ---
+              fun arr(k: String): JSONArray = try { JSONArray(sp.getString(k, "[]")) } catch (e: Exception) { JSONArray() }
+              fun saveArr(k: String, a: JSONArray) { sp.edit().putString(k, a.toString()).apply() }
+              fun obj(k: String): JSONObject = try { JSONObject(sp.getString(k, "{}")) } catch (e: Exception) { JSONObject() }
+              fun saveObj(k: String, o: JSONObject) { sp.edit().putString(k, o.toString()).apply() }
+
+              // --- Kullanıcının düzenlediği komut cümleleri / cevaplar ---
+              fun phraseOverride(lang: String, id: String): String? = sp.getString("ph_${lang}_$id", null)
+              fun setPhraseOverride(lang: String, id: String, v: String?) {
+                  val e = sp.edit()
+                  if (v == null) e.remove("ph_${lang}_$id") else e.putString("ph_${lang}_$id", v)
+                  e.apply()
+              }
+              fun responseOverride(lang: String, key: String): String? = sp.getString("rs_${lang}_$key", null)
+              fun setResponseOverride(lang: String, key: String, v: String?) {
+                  val e = sp.edit()
+                  if (v == null) e.remove("rs_${lang}_$key") else e.putString("rs_${lang}_$key", v)
+                  e.apply()
+              }
+          }
+
+          /** Kapatılabilir özellik grupları (komut kimlikleri). */
+          object Features {
+              val groups: List<Pair<String, List<String>>> = listOf(
+                  "time" to listOf("TIME", "DATE"),
+                  "hijri" to listOf("HIJRI"),
+                  "prayer" to listOf("PRAYER_AT"),
+                  "sw" to listOf("SW_START", "SW_STOP", "SW_SAVE", "SW_RESET", "SW_LIST"),
+                  "cd" to listOf("CD_CANCEL", "CD_START"),
+                  "alarm" to listOf("ALARM_CANCEL", "ALARM_SET", "REMAIN"),
+                  "remind" to listOf("REMIND"),
+                  "flash" to listOf("FLASH_OFF", "FLASH_ON"),
+                  "bright" to listOf("BRIGHT"),
+                  "vol" to listOf("VOL"),
+                  "rec" to listOf("REC_STOP", "REC_START"),
+                  "notes" to listOf("NOTE_READ", "NOTES_OPEN", "NOTE_START"),
+                  "music" to listOf("MUSIC_STOP", "MUSIC_PAUSE", "MUSIC_NEXT", "MUSIC_PREV", "MUSIC_PLAY"),
+                  "steps" to listOf("STEPS"),
+                  "heart" to listOf("HEART"),
+                  "exercise" to listOf("EXERCISE"),
+                  "power" to listOf("PS_OFF", "PS_ON"),
+                  "lang" to listOf("LANG"),
+                  "sync" to listOf("SYNC"),
+                  "custom" to emptyList()
+              )
+              fun groupOf(id: String): String? = groups.firstOrNull { id in it.second }?.first
           }
           KUTBI_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Receivers.kt')"
@@ -2011,6 +2161,7 @@ jobs:
                       else -> L.t(lang, "rem_fire", "n" to name.ifBlank { "" })
                   }
 
+                  // titreşim (bildirimden "Kapat" ile kesilir)
                   val pat = LongArray(41) { k -> if (k == 0) 0L else if (k % 2 == 1) 600L else 400L }
                   Ops.vibrate(ctx, pat)
 
@@ -2049,6 +2200,7 @@ jobs:
 
           class BootReceiver : BroadcastReceiver() {
               override fun onReceive(ctx: Context, i: Intent) {
+                  // Mikrofon servisi açılışta otomatik başlatılamaz; sadece planlı alarmları geri yükler.
                   Sched.rescheduleAll(ctx, Prefs(ctx))
               }
           }
@@ -2067,16 +2219,24 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
+          /** Ses kaydı: uygulama klasörüne yazar, bitince saatin Recordings/Kutbi klasörüne de kopyalar. */
           class Recorder(private val ctx: Context) {
               private var mr: MediaRecorder? = null
               private var file: File? = null
               val active: Boolean get() = mr != null
 
+              companion object {
+                  @Volatile var recording = false
+                  fun dir(ctx: Context): File = (ctx.getExternalFilesDir("recordings") ?: ctx.filesDir).also { it.mkdirs() }
+                  fun list(ctx: Context): List<File> =
+                      dir(ctx).listFiles { f -> f.extension == "m4a" }?.sortedByDescending { it.lastModified() } ?: emptyList()
+              }
+
               @Suppress("DEPRECATION")
               fun start(): Boolean {
                   if (mr != null) return true
                   return try {
-                      val dir = ctx.getExternalFilesDir("recordings") ?: ctx.filesDir
+                      val dir = Recorder.dir(ctx)
                       val name = "kutbi_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".m4a"
                       val f = File(dir, name)
                       val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else MediaRecorder()
@@ -2089,6 +2249,7 @@ jobs:
                       r.prepare()
                       r.start()
                       mr = r; file = f
+                      recording = true
                       true
                   } catch (e: Exception) { mr = null; false }
               }
@@ -2096,6 +2257,7 @@ jobs:
               fun stop(): Boolean {
                   val r = mr ?: return false
                   mr = null
+                  recording = false
                   try { r.stop() } catch (e: Exception) { }
                   try { r.release() } catch (e: Exception) { }
                   file?.let { publish(it) }
@@ -2113,7 +2275,7 @@ jobs:
                           val uri = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v) ?: continue
                           ctx.contentResolver.openOutputStream(uri)?.use { out -> f.inputStream().use { it.copyTo(out) } }
                           return
-                      } catch (e: Exception) { }
+                      } catch (e: Exception) { /* sonraki klasörü dene */ }
                   }
               }
           }
@@ -2135,6 +2297,7 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
+          /** Konuşulan komutları anlayıp çalıştıran beyin. Hep ana thread'de çağrılır. */
           object SwState {
               @Volatile var running = false
               @Volatile var start = 0L
@@ -2164,16 +2327,20 @@ jobs:
               private val dict = StringBuilder()
               private val main = Handler(Looper.getMainLooper())
 
+
               private val lang get() = prefs.lang
               private fun a() = prefs.address()
               private fun say(key: String, vararg kv: Pair<String, String>) = host.say(L.t(lang, key, "a" to a(), *kv))
               private fun openSt(s: St, ms: Long) { st = s; until = System.currentTimeMillis() + ms }
 
+              // ------------------------------------------------------------------ giriş
+              /** Tanıyıcının önerdiği cümleler (en iyi ilk). */
               fun onSpeech(cands: List<String>) {
                   if (cands.isEmpty()) return
                   val now = System.currentTimeMillis()
                   if (st != St.NONE && now > until) { if (st == St.NOTE_DICT) finishNote() else st = St.NONE }
                   if (st != St.NONE) { continueState(cands.first()); return }
+                  // Uyandırma kelimesi yoksa HİÇBİR ŞEY yapılmaz.
                   for (c in cands) {
                       val n = Util.fold(c)
                       val rest = Util.findWake(n, wakeList(), prefs.wakeLevel) ?: continue
@@ -2184,6 +2351,7 @@ jobs:
 
               private fun wakeList() = Util.wakeWords(prefs.wakeWords)
 
+              /** Elle yazılan komut (uyandırma kelimesi gerekmez). */
               fun onTyped(raw: String) {
                   val n = Util.fold(raw)
                   if (n.isEmpty()) return
@@ -2192,6 +2360,7 @@ jobs:
                   handleCmd(Util.findWake(n, wakeList(), prefs.wakeLevel) ?: n)
               }
 
+              /** Servis her birkaç saniyede çağırır: süresi dolan not dikteyi otomatik kaydeder. */
               fun tick() {
                   if (st != St.NONE && System.currentTimeMillis() > until) {
                       if (st == St.NOTE_DICT) finishNote() else st = St.NONE
@@ -2200,12 +2369,15 @@ jobs:
 
               private fun handleCmd(cmd: String) {
                   if (cmd.isEmpty()) { openSt(St.AWAIT, 10_000); say("listening"); return }
-                  customExact(cmd)?.let { host.say(it); return }
+                  val customOn = prefs.featureOn("custom")
+                  if (customOn) customExact(cmd)?.let { host.say(it); return }
                   val def = Intents.match(prefs, lang, cmd)
                   if (def == null) {
-                      customContains(cmd)?.let { host.say(it); return }
+                      if (customOn) customContains(cmd)?.let { host.say(it); return }
                       say("unknown"); return
                   }
+                  val grp = Features.groupOf(def.id)
+                  if (grp != null && !prefs.featureOn(grp)) { say("feature_off"); return }
                   exec(def.id, cmd)
               }
 
@@ -2216,6 +2388,7 @@ jobs:
                   val f = Util.fold(it.optString("c")); f.length >= 3 && n.contains(f)
               }?.let { fill(it.optString("r")) }
 
+              // ------------------------------------------------------------------ durumlu konuşmalar
               private fun continueState(raw: String) {
                   val n = Util.fold(raw)
                   when (st) {
@@ -2243,7 +2416,7 @@ jobs:
                                   val nm = raw.replace(Regex("(?i)^\\s*(evet|yes|نعم)[,.!\\s]*"), "").trim()
                                   if (nm.isBlank()) { openSt(St.NAME_TEXT, 20_000); say("ask_name") } else finalizeName(nm)
                               }
-                              else -> finalizeName(raw.trim())
+                              else -> finalizeName(raw.trim())   // doğrudan isim söylendi
                           }
                       }
                       St.NAME_TEXT -> finalizeName(raw.trim())
@@ -2271,6 +2444,7 @@ jobs:
                   }
               }
 
+              // ------------------------------------------------------------------ notlar
               private fun finishNote() {
                   val text = dict.toString().trim()
                   dict.clear()
@@ -2289,12 +2463,14 @@ jobs:
                   pendingNoteText = ""
               }
 
+              // ------------------------------------------------------------------ yardımcılar
               private fun has(cmd: String, vararg words: String) = words.any { Util.has(cmd, Util.fold(it)) }
               private fun isDown(c: String) = has(c, "kis", "azalt", "dusur", "karart", "lower", "decrease", "dim", "reduce", "down", "قلل", "اخفض", "نقص")
               private fun isUp(c: String) = has(c, "arttir", "artir", "yukselt", "coz", "aydinlat", "increase", "raise", "up", "brighter", "louder", "زد", "ارفع", "زيادة")
               private fun num(cmd: String): Int? = Regex("(\\d{1,3})").find(Parse.digits(cmd))?.value?.toIntOrNull()
 
-              private fun elapsedSec(): Int = (SwState.elapsedMs() / 1000).toInt()
+              private fun elapsedSec(): Int =
+                  (SwState.elapsedMs() / 1000).toInt()
 
               private val prayerKeys = listOf(
                   listOf("imsak", "sabah", "fajr", "فجر"), listOf("gunes", "sunrise", "شروق"),
@@ -2371,6 +2547,7 @@ jobs:
                   say("cd_started", "d" to Util.fmtDur(lang, sec))
               }
 
+              // ------------------------------------------------------------------ komut yürütme
               private fun exec(id: String, cmd: String) {
                   when (id) {
                       "TIME" -> {
@@ -2389,7 +2566,7 @@ jobs:
                           }
                       }
                       "SW_START" -> {
-                          SwState.acc = 0; SwState.start = SystemClock.elapsedRealtime(); SwState.running = true
+                          SwState.acc = 0; SwState.start = SystemClock.elapsedRealtime(); SwState.running = true   // önce başlat, sonra söyle
                           say("sw_started")
                       }
                       "SW_STOP" -> {
@@ -2407,7 +2584,7 @@ jobs:
                               say("sw_saved")
                           }
                       }
-                      "SW_RESET" -> { SwState.running = false; SwState.acc = 0; say("sw_reset") }
+                      "SW_RESET" -> { SwState.running = false; SwState.acc = 0; say("sw_reset") }   // kayıtlı süreler silinmez
                       "SW_LIST" -> {
                           val a = prefs.arr("sw_saved")
                           if (a.length() == 0) say("sw_empty") else {
@@ -2584,6 +2761,7 @@ jobs:
           import org.json.JSONObject
           import java.util.UUID
 
+          /** Alarm / hatırlatıcı / geri sayım kayıtları ve AlarmManager planlaması. */
           object Sched {
               fun items(p: Prefs): MutableList<JSONObject> {
                   val a = p.arr("items")
@@ -2617,6 +2795,7 @@ jobs:
                   save(p, items(p).filter { it.optString("id") != id })
               }
 
+              /** Çalan kaydı listeden çıkarıp döndürür. */
               fun take(p: Prefs, id: String): JSONObject? {
                   val l = items(p)
                   val it = l.firstOrNull { x -> x.optString("id") == id } ?: return null
@@ -2649,6 +2828,160 @@ jobs:
               }
           }
           KUTBI_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Speaker.kt')"
+          cat > 'app/src/main/java/com/kutbi/watch/Speaker.kt' <<'KUTBI_EOF'
+          package com.kutbi.watch
+
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioFocusRequest
+          import android.media.AudioManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.Toast
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          /**
+           * Konuşma motoru. 10 ses: hepsi aynı (10. numaralı, beğenilen) erkek sesi üzerinden,
+           * farklı kalın perde ve hızlarla üretilir. 10. ses ayarı olduğu gibi korunur.
+           */
+          class Speaker(ctx: Context, private val prefs: Prefs) : TextToSpeech.OnInitListener {
+              private val app = ctx.applicationContext
+              private val main = Handler(Looper.getMainLooper())
+              private val am = app.getSystemService(AudioManager::class.java)
+              private var failedEngine: String? = null
+              private var engine: String? = wantEngine()
+              private var tts: TextToSpeech? = TextToSpeech(app, this, engine)
+              private var ready = false
+              private val callbacks = HashMap<String, (() -> Unit)?>()
+              private var counter = 0
+              private var queued: Pair<String, (() -> Unit)?>? = null
+              private var focus: AudioFocusRequest? = null
+              private val attrs = AudioAttributes.Builder()
+                  .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+              private val pitchMul = floatArrayOf(0.70f, 0.73f, 0.76f, 0.72f, 0.78f, 0.74f, 0.80f, 0.68f, 0.77f, 0.84f)
+              private val rateMul = floatArrayOf(0.95f, 1.00f, 0.97f, 1.02f, 0.93f, 1.00f, 0.96f, 0.98f, 1.03f, 1.00f)
+
+              /** Ayarlardaki motor; boşsa Samsung varsa Samsung, yoksa sistem varsayılanı. */
+              private fun wantEngine(): String? {
+                  val list = Ops.ttsEngines(app).map { it.first }
+                  val pref = prefs.ttsEngine
+                  val w = when {
+                      pref.isNotEmpty() -> if (pref in list) pref else null
+                      "com.samsung.SMT" in list -> "com.samsung.SMT"
+                      else -> null
+                  }
+                  return if (w != null && w == failedEngine) null else w
+              }
+
+              private fun reinit(e: String?) {
+                  ready = false
+                  try { tts?.shutdown() } catch (x: Exception) { }
+                  engine = e
+                  tts = TextToSpeech(app, this, e)
+              }
+
+              override fun onInit(status: Int) {
+                  ready = status == TextToSpeech.SUCCESS
+                  if (!ready) {
+                      KutbiService.lastTts = "TTS: başlatılamadı ($status)"
+                      if (engine != null) { failedEngine = engine; main.post { reinit(wantEngine()) } }
+                      return
+                  }
+                  tts?.setAudioAttributes(attrs)
+                  tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onDone(id: String?) { fire(id) }
+                      @Deprecated("Deprecated in Java")
+                      override fun onError(id: String?) { KutbiService.lastTts = "TTS: konuşma hatası"; fire(id) }
+                      override fun onError(id: String?, code: Int) { KutbiService.lastTts = "TTS: hata $code"; fire(id) }
+                  })
+                  val q = queued
+                  queued = null
+                  if (q != null) { if (ready) speak(q.first, q.second) else main.post { q.second?.invoke() } }
+              }
+
+              private fun fire(id: String?) {
+                  main.post {
+                      if (callbacks.isEmpty() || callbacks.size == 1) abandon()
+                      callbacks.remove(id)?.invoke()
+                  }
+              }
+
+              private fun abandon() { focus?.let { try { am.abandonAudioFocusRequest(it) } catch (e: Exception) { } }; focus = null }
+
+              /** Motor bu dili okuyabiliyor mu? (hazır değilse null) */
+              fun langOk(code: String): Boolean? {
+                  val t = tts ?: return null
+                  if (!ready) return null
+                  val loc = when (code) { "ar" -> Locale("ar"); "en" -> Locale.US; else -> Locale("tr", "TR") }
+                  return try { t.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE } catch (e: Exception) { false }
+              }
+
+              private fun apply(): Boolean {
+                  val t = tts ?: return false
+                  val lang = prefs.lang
+                  val loc = when (lang) { "ar" -> Locale("ar"); "en" -> Locale.US; else -> Locale("tr", "TR") }
+                  val r = t.setLanguage(loc)
+                  if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) KutbiService.lastTts = L.t(lang, "diag_tts_lang")
+                  else if (KutbiService.lastTts.startsWith("TTS") || KutbiService.lastTts == L.t(lang, "diag_tts_lang")) KutbiService.lastTts = ""
+                  val voices = try {
+                      t.voices?.filter { it.locale.language == loc.language }?.sortedBy { it.name } ?: emptyList()
+                  } catch (e: Exception) { emptyList() }
+                  val idx = prefs.voiceIdx.coerceIn(0, 9)
+                  // Kadın sesi olduğu isminden anlaşılanları ele (Android cinsiyet bilgisi vermez)
+                  val bad = listOf("female", "smtf", "-sf", "_sf", "-f0", "_f0")
+                  val male = voices.filter { v -> bad.none { v.name.lowercase().contains(it) } }
+                  val pool0 = if (male.isNotEmpty()) male else voices
+                  val online = Ops.online(app)
+                  if (!online && voices.isNotEmpty() && voices.all { it.isNetworkConnectionRequired }) {
+                      KutbiService.lastTts = L.t(lang, "diag_tts_offline")
+                      return false
+                  }
+                  val offlinePool = pool0.filter { !it.isNetworkConnectionRequired }
+                  val pool = if (!online && offlinePool.isNotEmpty()) offlinePool else pool0
+                  if (pool.isNotEmpty()) {
+                      // Her zaman 10. numaralı sesin motor sesi; farklılık perde ve hızdan gelir
+                      try { t.setVoice(pool[9 % pool.size]) } catch (e: Exception) { }
+                  }
+                  t.setSpeechRate((prefs.rate * rateMul[idx]).coerceIn(0.4f, 2.5f))
+                  t.setPitch((prefs.pitch * pitchMul[idx]).coerceIn(0.5f, 2f))
+                  return !(r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
+              }
+
+              fun speak(text: String, done: (() -> Unit)? = null) {
+                  val t = tts
+                  if (t == null) { main.post { done?.invoke() }; return }
+                  val want = wantEngine()
+                  if (want != engine) { queued = text to done; reinit(want); return }
+                  if (!ready) { queued = text to done; return }
+                  if (!apply()) {
+                      // Bu dilde ses yok: yanlış dilde okumak yerine cevabı ekranda göster
+                      Toast.makeText(app, text, Toast.LENGTH_LONG).show()
+                      main.post { done?.invoke() }
+                      return
+                  }
+                  try {
+                      val f = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).setAudioAttributes(attrs).build()
+                      am.requestAudioFocus(f); focus = f
+                  } catch (e: Exception) { }
+                  val id = "u${counter++}"
+                  callbacks[id] = done
+                  val p = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
+                  if (t.speak(text, TextToSpeech.QUEUE_ADD, p, id) != TextToSpeech.SUCCESS) {
+                      KutbiService.lastTts = "TTS: konuşma başlatılamadı"
+                      callbacks.remove(id)
+                      main.post { done?.invoke() }
+                  }
+              }
+
+              fun stop() { tts?.stop() }
+              fun shutdown() { try { tts?.shutdown() } catch (e: Exception) { }; tts = null; abandon() }
+          }
+          KUTBI_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/kutbi/watch/Util.kt')"
           cat > 'app/src/main/java/com/kutbi/watch/Util.kt' <<'KUTBI_EOF'
           package com.kutbi.watch
@@ -2657,6 +2990,7 @@ jobs:
           import java.util.Locale
 
           object Util {
+              /** Uyandırma kelimesi: kutbi, kutubi, kutupbi, kotbi, kutbe, kutpi ... + Arapça yazımlar */
               val WAKE = Regex("""\bk[uo]t[uo]?p?\s?[bp]\s?[iye]\b|قطبي|كتبي|قتبي""")
 
               fun lev(a: String, b: String): Int {
@@ -2673,6 +3007,7 @@ jobs:
                   return dp[b.length]
               }
 
+              /** Ünsüz iskeleti: ünlüleri at, b/p, k/g/q, t/d aynı say ("kutbi", "kutup", "kutbu" -> "ktb"). Latin değilse boş. */
               fun skeleton(s: String): String {
                   val sb = StringBuilder()
                   for (ch in s) {
@@ -2699,6 +3034,7 @@ jobs:
                   return false
               }
 
+              /** Uyandırma kelimesi cümlenin başında (ilk 3 kelime içinde) varsa kalan komutu döndürür, yoksa null. */
               fun findWake(n: String, words: List<String>, level: Int): String? {
                   val t = n.split(' ').filter { it.isNotEmpty() }
                   for (i in 0 until minOf(t.size, 3)) {
@@ -2711,6 +3047,7 @@ jobs:
 
               fun wakeWords(raw: String): List<String> = raw.split('|').map { fold(it).replace(" ", "") }.filter { it.length >= 3 }
 
+              /** Küçük harf + Türkçe/Arapça işaretleri sadeleştirme, noktalama temizleme. */
               fun fold(s: String): String {
                   val sb = StringBuilder(s.length)
                   for (ch in s) {
@@ -2737,6 +3074,7 @@ jobs:
                   return sb.toString().replace(Regex("\\s+"), " ").trim()
               }
 
+              /** Kısa (<=3 harf) parçalar tam kelime olarak, uzunlar içerik olarak aranır. */
               fun has(n: String, p: String): Boolean =
                   if (p.length <= 3) " $n ".contains(" $p ") else n.contains(p)
 
@@ -2797,6 +3135,7 @@ jobs:
                   return TrNum.words(hh) + mm
               }
 
+              /** Alarm için okunuş: "yirmi buçuk" gibi. */
               fun alarmWords(lang: String, h: Int, m: Int): String =
                   if (lang == "tr" && m == 30) TrNum.words(h) + " buçuk" else timeWords(lang, h, m)
 
@@ -2819,12 +3158,14 @@ jobs:
               }
           }
 
+          /** Konuşulan saat/süre ifadelerini ayrıştırma (Türkçe sayı kelimeleri dahil). */
           object Parse {
               private val units = mapOf("sifir" to 0, "bir" to 1, "iki" to 2, "uc" to 3, "dort" to 4,
                   "bes" to 5, "alti" to 6, "yedi" to 7, "sekiz" to 8, "dokuz" to 9)
               private val tens = mapOf("on" to 10, "yirmi" to 20, "otuz" to 30, "kirk" to 40, "elli" to 50,
                   "altmis" to 60, "yetmis" to 70, "seksen" to 80, "doksan" to 90)
 
+              /** "on uc elli iki" -> "13 52" (girdi fold edilmiş olmalı) */
               fun digits(n: String): String {
                   val t = n.split(' ')
                   val out = ArrayList<String>()
@@ -2864,11 +3205,13 @@ jobs:
                   if (n.contains("yarim saat") || n.contains("half an hour")) { total += 1800; found = true }
                   if (n.contains("ceyrek saat")) { total += 900; found = true }
                   if (!found) {
+                      // sadece sayı söylendiyse (geri sayım "5" gibi) dakika kabul et
                       Regex("""^\D*(\d{1,3})\D*$""").find(n)?.let { total = it.groupValues[1].toInt() * 60; found = true }
                   }
                   return if (found && total > 0) total else null
               }
 
+              /** Saat ifadesi -> (saat, dakika). "14:45", "saat 20 buçuk", "saat on dört kırk beş", "7 pm" ... */
               fun clock(raw: String): Pair<Int, Int>? {
                   val n = digits(Util.fold(raw))
                   var h: Int? = null
@@ -2955,6 +3298,12 @@ jobs:
               <style name="Theme.Kutbi" parent="@android:style/Theme.DeviceDefault">
                   <item name="android:windowSwipeToDismiss">false</item>
               </style>
+              <style name="Theme.Kutbi.Translucent" parent="@android:style/Theme.DeviceDefault">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowNoTitle">true</item>
+                  <item name="android:windowAnimationStyle">@null</item>
+              </style>
           </resources>
           KUTBI_EOF
           mkdir -p "$(dirname 'build.gradle.kts')"
@@ -2992,8 +3341,11 @@ jobs:
         if: failure()
         working-directory: kutbi_src
         run: |
-          grep -E "^e: |error:|What went wrong" -A2 build.log | head -60 || true
+          grep -E "^e: |error:|AAPT|Execution failed" build.log | sed -e "s#file:///home/runner/work/[^/]*/[^/]*/kutbi_src/app/src/main/java/com/kutbi/watch/##" | head -12 | while IFS= read -r l; do echo "::error::$l"; done
+          true
       - uses: actions/upload-artifact@v4
         with:
           name: Kutbi-apk
           path: kutbi_src/app/build/outputs/apk/debug/*.apk
+
+
