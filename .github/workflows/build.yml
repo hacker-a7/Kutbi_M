@@ -189,10 +189,25 @@ jobs:
                   return !(hijriOk && prayerOk && weatherOk)
               }
 
+              @Volatile var lastError = ""
+
               private fun get(u: String): String {
-                  val c = URL(u).openConnection() as HttpURLConnection
-                  c.connectTimeout = 15000; c.readTimeout = 25000
-                  try { return c.inputStream.bufferedReader().readText() } finally { c.disconnect() }
+                  var err: Exception? = null
+                  for (attempt in 1..3) {
+                      val c = URL(u).openConnection() as HttpURLConnection
+                      try {
+                          c.connectTimeout = 15000; c.readTimeout = 25000
+                          c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) Kutbi/1.0")
+                          c.setRequestProperty("Accept", "application/json")
+                          val code = c.responseCode
+                          if (code != 200) throw Exception("HTTP $code")
+                          return c.inputStream.bufferedReader().readText()
+                      } catch (e: Exception) {
+                          err = e
+                          try { Thread.sleep(700L * attempt) } catch (x: Exception) { }
+                      } finally { c.disconnect() }
+                  }
+                  throw err ?: Exception("?")
               }
 
               @Volatile var lastHijriOk = false
@@ -217,50 +232,66 @@ jobs:
               /** Arka plan thread'inde çağır. Herhangi bir veri alındıysa true. */
               fun run(ctx: Context, p: Prefs): Boolean {
                   lastHijriOk = false; lastPrayerOk = false; lastWeatherOk = false
-                  try {
-                      val hj = p.obj("hijri")
+                  lastError = ""
+                  val hj = p.obj("hijri")
+                  var hijriMonths = 0
+                  kotlin.run {
                       val c = Calendar.getInstance()
                       c.add(Calendar.MONTH, -1)
                       for (i in 0 until 13) {
                           val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
-                          val data = JSONObject(get("https://api.aladhan.com/v1/gToHCalendar/$mo/$y")).getJSONArray("data")
-                          for (j in 0 until data.length()) {
-                              val d = data.getJSONObject(j)
-                              val g = d.getJSONObject("gregorian").getString("date")
-                              val h = d.getJSONObject("hijri")
-                              hj.put(gKey(g), "${h.getString("day").toInt()}|${h.getJSONObject("month").getInt("number")}|${h.getString("year")}")
+                          try {
+                              val data = JSONObject(get("https://api.aladhan.com/v1/gToHCalendar/$mo/$y")).getJSONArray("data")
+                              for (j in 0 until data.length()) {
+                                  val d = data.getJSONObject(j)
+                                  val g = d.getJSONObject("gregorian").getString("date")
+                                  val h = d.getJSONObject("hijri")
+                                  hj.put(gKey(g), "${h.getString("day").toInt()}|${h.getJSONObject("month").getInt("number")}|${h.getString("year")}")
+                              }
+                              hijriMonths++
+                          } catch (e: Exception) {
+                              lastError = "Hicri: " + (e.message ?: e.javaClass.simpleName)
+                              if (hijriMonths == 0 && i >= 1) break   // sunucuya hiç ulaşılamıyor
                           }
                           c.add(Calendar.MONTH, 1)
                       }
-                      p.saveObj("hijri", hj)
-                      lastHijriOk = true
-                  } catch (e: Exception) { }
+                  }
+                  if (hijriMonths > 0) { p.saveObj("hijri", hj); lastHijriOk = true }
+                  else if (lastError.isEmpty()) lastError = "Hicri: veri alinamadi"
 
                   if (p.city.isNotBlank()) {
-                      try {
-                          val pr = p.obj("prayers")
-                          val addr = listOf(p.district, p.city, p.country).filter { it.isNotBlank() }.joinToString(", ")
-                          val turkey = Util.fold(p.country).contains("turk")
-                          val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
-                          val c = Calendar.getInstance()
-                          for (i in 0 until 2) {
-                              val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
-                              val data = JSONObject(get("https://api.aladhan.com/v1/calendarByAddress/$y/$mo?address=${enc(addr)}&method=$method"))
-                                  .getJSONArray("data")
-                              for (j in 0 until data.length()) {
-                                  val d = data.getJSONObject(j)
-                                  val t = d.getJSONObject("timings")
-                                  fun hm(k: String) = t.getString(k).take(5)
-                                  val g = d.getJSONObject("date").getJSONObject("gregorian").getString("date")
-                                  pr.put(gKey(g), listOf(hm("Fajr"), hm("Sunrise"), hm("Dhuhr"), hm("Asr"), hm("Maghrib"), hm("Isha")).joinToString(","))
+                      var geo: Triple<Double, Double, String>? = null
+                      try { geo = locate(p) } catch (e: Exception) { lastError = "Konum: " + (e.message ?: e.javaClass.simpleName) }
+                      if (geo != null) {
+                          try {
+                              val pr = p.obj("prayers")
+                              val turkey = Util.fold(p.country).contains("turk")
+                              val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
+                              val tz = enc(java.util.TimeZone.getDefault().id)
+                              val c = Calendar.getInstance()
+                              var months = 0
+                              for (i in 0 until 2) {
+                                  val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
+                                  try {
+                                      val data = JSONObject(get("https://api.aladhan.com/v1/calendar/$y/$mo?latitude=${geo.first}&longitude=${geo.second}&method=$method&timezonestring=$tz"))
+                                          .getJSONArray("data")
+                                      for (j in 0 until data.length()) {
+                                          val d = data.getJSONObject(j)
+                                          val t = d.getJSONObject("timings")
+                                          fun hm(k: String) = t.getString(k).take(5)
+                                          val g = d.getJSONObject("date").getJSONObject("gregorian").getString("date")
+                                          pr.put(gKey(g), listOf(hm("Fajr"), hm("Sunrise"), hm("Dhuhr"), hm("Asr"), hm("Maghrib"), hm("Isha")).joinToString(","))
+                                      }
+                                      months++
+                                  } catch (e: Exception) {
+                                      if (i == 0) throw e
+                                  }
+                                  c.add(Calendar.MONTH, 1)
                               }
-                              c.add(Calendar.MONTH, 1)
-                          }
-                          p.saveObj("prayers", pr)
-                          lastPrayerOk = true
-                      } catch (e: Exception) { }
-
-                      try { fetchWeather(p); lastWeatherOk = true } catch (e: Exception) { }
+                              if (months > 0) { p.saveObj("prayers", pr); lastPrayerOk = true }
+                          } catch (e: Exception) { lastError = "Namaz: " + (e.message ?: e.javaClass.simpleName) }
+                          try { fetchWeather(p, geo); lastWeatherOk = true } catch (e: Exception) { if (lastError.isEmpty()) lastError = "Hava: " + (e.message ?: e.javaClass.simpleName) }
+                      }
                   }
                   purge(p)
                   val any = lastHijriOk || lastPrayerOk || lastWeatherOk
@@ -268,11 +299,10 @@ jobs:
                   return any
               }
 
-              /** İl/ilçe adından koordinat bulur (Open-Meteo geocoding), 7 günlük tahmini kaydeder. */
-              private fun fetchWeather(p: Prefs) {
+              /** İl/ilçe adından koordinat bulur (Open-Meteo geocoding): (enlem, boylam, yer adı). */
+              private fun locate(p: Prefs): Triple<Double, Double, String> {
                   val turkey = Util.fold(p.country).contains("turk")
                   val cityF = Util.fold(p.city)
-                  var lat = 0.0; var lon = 0.0; var place = ""; var found = false
                   for (q in listOf(p.district, p.city).filter { it.isNotBlank() }) {
                       val res = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name=${enc(q)}&count=10&language=tr&format=json"))
                           .optJSONArray("results") ?: continue
@@ -284,12 +314,13 @@ jobs:
                           if (cityF.isEmpty() || hay.contains(cityF)) { pick = r; break }
                       }
                       if (pick == null && q == p.city && res.length() > 0) pick = res.getJSONObject(0)
-                      if (pick != null) {
-                          lat = pick.getDouble("latitude"); lon = pick.getDouble("longitude")
-                          place = pick.optString("name"); found = true; break
-                      }
+                      if (pick != null) return Triple(pick.getDouble("latitude"), pick.getDouble("longitude"), pick.optString("name"))
                   }
-                  if (!found) throw Exception("konum bulunamadi")
+                  throw Exception("konum bulunamadi")
+              }
+
+              private fun fetchWeather(p: Prefs, geo: Triple<Double, Double, String>) {
+                  val lat = geo.first; val lon = geo.second; val place = geo.third
                   val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
                       "&current=temperature_2m,weather_code" +
                       "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
@@ -643,7 +674,7 @@ jobs:
                   Toast.makeText(ctx, syncInfo, Toast.LENGTH_SHORT).show()
                   Thread {
                       try { DataSync.run(ctx, prefs) } catch (e: Exception) { }
-                      val m = L.t(prefs.lang, DataSync.resultKey(prefs))
+                      val m = L.t(prefs.lang, DataSync.resultKey(prefs)) + (if (DataSync.lastError.isNotEmpty()) "\n" + DataSync.lastError else "")
                       mainH.post {
                           syncInfo = m
                           Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
@@ -1787,6 +1818,8 @@ jobs:
         with:
           name: Kutbi-apk
           path: kutbi_src/app/build/outputs/apk/debug/*.apk
+
+
 
 
 
