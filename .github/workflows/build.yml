@@ -229,69 +229,60 @@ jobs:
 
               private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
+              private fun hmOf(t: JSONObject, k: String) = t.getString(k).take(5)
+
               /** Arka plan thread'inde çağır. Herhangi bir veri alındıysa true. */
               fun run(ctx: Context, p: Prefs): Boolean {
                   lastHijriOk = false; lastPrayerOk = false; lastWeatherOk = false
                   lastError = ""
+                  var geo: Triple<Double, Double, String>? = null
+                  if (p.city.isNotBlank()) {
+                      try { geo = locate(p) } catch (e: Exception) { lastError = "Konum: " + (e.message ?: e.javaClass.simpleName) }
+                  }
+                  val turkey = Util.fold(p.country).contains("turk")
+                  val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
+                  val cal = if (turkey) "&calendarMethod=DIYANET" else ""
+                  val tz = enc(java.util.TimeZone.getDefault().id)
+                  // Konum yoksa hicri için Mekke koordinatı yeterli (hicri tarih konuma bağlı değil)
+                  val lat = geo?.first ?: 21.4225
+                  val lon = geo?.second ?: 39.8262
                   val hj = p.obj("hijri")
+                  val pr = p.obj("prayers")
                   var hijriMonths = 0
-                  kotlin.run {
-                      val c = Calendar.getInstance()
-                      c.add(Calendar.MONTH, -1)
-                      for (i in 0 until 13) {
-                          val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
-                          try {
-                              val data = JSONObject(get("https://api.aladhan.com/v1/gToHCalendar/$mo/$y")).getJSONArray("data")
-                              for (j in 0 until data.length()) {
-                                  val d = data.getJSONObject(j)
-                                  val g = d.getJSONObject("gregorian").getString("date")
-                                  val h = d.getJSONObject("hijri")
-                                  hj.put(gKey(g), "${h.getString("day").toInt()}|${h.getJSONObject("month").getInt("number")}|${h.getString("year")}")
+                  var prayerMonths = 0
+                  val c = Calendar.getInstance()
+                  c.set(Calendar.DAY_OF_MONTH, 1)
+                  c.add(Calendar.MONTH, -1)
+                  for (i in 0 until 14) {          // geçen ay ... 12 ay sonrası
+                      val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
+                      try {
+                          val data = JSONObject(get("https://api.aladhan.com/v1/calendar/$y/$mo?latitude=$lat&longitude=$lon&method=$method&timezonestring=$tz$cal"))
+                              .getJSONArray("data")
+                          for (j in 0 until data.length()) {
+                              val d = data.getJSONObject(j)
+                              val date = d.getJSONObject("date")
+                              val key = gKey(date.getJSONObject("gregorian").getString("date"))
+                              val h = date.getJSONObject("hijri")
+                              hj.put(key, "${h.getString("day").toInt()}|${h.getJSONObject("month").getInt("number")}|${h.getString("year")}")
+                              if (geo != null && (i == 1 || i == 2)) {
+                                  val t = d.getJSONObject("timings")
+                                  pr.put(key, listOf(hmOf(t, "Fajr"), hmOf(t, "Sunrise"), hmOf(t, "Dhuhr"), hmOf(t, "Asr"), hmOf(t, "Maghrib"), hmOf(t, "Isha")).joinToString(","))
                               }
-                              hijriMonths++
-                          } catch (e: Exception) {
-                              lastError = "Hicri: " + (e.message ?: e.javaClass.simpleName)
-                              if (hijriMonths == 0 && i >= 1) break   // sunucuya hiç ulaşılamıyor
                           }
-                          c.add(Calendar.MONTH, 1)
+                          hijriMonths++
+                          if (geo != null && (i == 1 || i == 2)) prayerMonths++
+                      } catch (e: Exception) {
+                          val msg = e.message ?: e.javaClass.simpleName
+                          if (i == 0 || i == 1) lastError = "Takvim: $msg"
+                          if (hijriMonths == 0 && i >= 2) break   // sunucuya hiç ulaşılamıyor
                       }
+                      c.add(Calendar.MONTH, 1)
                   }
                   if (hijriMonths > 0) { p.saveObj("hijri", hj); lastHijriOk = true }
-                  else if (lastError.isEmpty()) lastError = "Hicri: veri alinamadi"
-
-                  if (p.city.isNotBlank()) {
-                      var geo: Triple<Double, Double, String>? = null
-                      try { geo = locate(p) } catch (e: Exception) { lastError = "Konum: " + (e.message ?: e.javaClass.simpleName) }
-                      if (geo != null) {
-                          try {
-                              val pr = p.obj("prayers")
-                              val turkey = Util.fold(p.country).contains("turk")
-                              val method = if (turkey) 13 else 3   // 13 = Diyanet İşleri Başkanlığı
-                              val tz = enc(java.util.TimeZone.getDefault().id)
-                              val c = Calendar.getInstance()
-                              var months = 0
-                              for (i in 0 until 2) {
-                                  val y = c.get(Calendar.YEAR); val mo = c.get(Calendar.MONTH) + 1
-                                  try {
-                                      val data = JSONObject(get("https://api.aladhan.com/v1/calendar/$y/$mo?latitude=${geo.first}&longitude=${geo.second}&method=$method&timezonestring=$tz"))
-                                          .getJSONArray("data")
-                                      for (j in 0 until data.length()) {
-                                          val d = data.getJSONObject(j)
-                                          val t = d.getJSONObject("timings")
-                                          fun hm(k: String) = t.getString(k).take(5)
-                                          val g = d.getJSONObject("date").getJSONObject("gregorian").getString("date")
-                                          pr.put(gKey(g), listOf(hm("Fajr"), hm("Sunrise"), hm("Dhuhr"), hm("Asr"), hm("Maghrib"), hm("Isha")).joinToString(","))
-                                      }
-                                      months++
-                                  } catch (e: Exception) {
-                                      if (i == 0) throw e
-                                  }
-                                  c.add(Calendar.MONTH, 1)
-                              }
-                              if (months > 0) { p.saveObj("prayers", pr); lastPrayerOk = true }
-                          } catch (e: Exception) { lastError = "Namaz: " + (e.message ?: e.javaClass.simpleName) }
-                          try { fetchWeather(p, geo); lastWeatherOk = true } catch (e: Exception) { if (lastError.isEmpty()) lastError = "Hava: " + (e.message ?: e.javaClass.simpleName) }
-                      }
+                  if (prayerMonths > 0) { p.saveObj("prayers", pr); lastPrayerOk = true }
+                  if (lastHijriOk && (geo == null || lastPrayerOk)) lastError = if (geo == null && p.city.isNotBlank()) lastError else ""
+                  if (geo != null) {
+                      try { fetchWeather(p, geo); lastWeatherOk = true } catch (e: Exception) { if (lastError.isEmpty()) lastError = "Hava: " + (e.message ?: e.javaClass.simpleName) }
                   }
                   purge(p)
                   val any = lastHijriOk || lastPrayerOk || lastWeatherOk
@@ -1818,6 +1809,7 @@ jobs:
         with:
           name: Kutbi-apk
           path: kutbi_src/app/build/outputs/apk/debug/*.apk
+
 
 
 
